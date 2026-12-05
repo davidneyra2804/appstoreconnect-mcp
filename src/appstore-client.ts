@@ -197,6 +197,35 @@ export interface AppAvailabilityDetail extends AppAvailabilitySummary {
 }
 
 /**
+ * The result of reading the availability of an app.
+ *
+ * The `complete` flag tells the write path whether the territory list is
+ * whole. A paginated read that ran out of page budget, or whose last page
+ * still carries a `links.next`, leaves the list partial. A partial list
+ * cannot decide which territories exist, so the write path refuses it.
+ */
+export interface AppAvailabilityRead {
+  /**
+   * Every availability record of the app, in the order Apple returned them.
+   *
+   * When the app has more than one record, only the **first** one is
+   * resolved with its territory list. The other records are listed in
+   * `recordIds`, and the write path refuses the call because the scope of
+   * the change would be ambiguous.
+   */
+  records: AppAvailabilityDetail[];
+  /** The ids of every availability record of the app, in order. */
+  recordIds: string[];
+  /**
+   * True when every page of both endpoints was read.
+   *
+   * It is false when the page budget was reached with a `links.next` still
+   * pending, or when Apple answered with a page that carries more data.
+   */
+  complete: boolean;
+}
+
+/**
  * The action a `set_app_availability` call performs.
  *
  * `remove` takes the app out of sale in the chosen territories.
@@ -330,8 +359,15 @@ export class AppStoreConnectClient {
 
   /**
    * Follow `links.next` until the page budget is exhausted.
+   *
+   * The `complete` flag is false when the loop stopped with a `links.next`
+   * still pending, which means the result holds only part of the collection.
    */
-  private async getAllPages(path: string): Promise<{ data: unknown[]; included: unknown[] }> {
+  private async getAllPages(path: string): Promise<{
+    data: unknown[];
+    included: unknown[];
+    complete: boolean;
+  }> {
     const data: unknown[] = [];
     const included: unknown[] = [];
     let next: string | undefined = path;
@@ -349,7 +385,7 @@ export class AppStoreConnectClient {
       this.logger.warn('Page budget reached, result truncated', { maxPages: this.maxPages });
     }
 
-    return { data, included };
+    return { data, included, complete: !next };
   }
 
   /**
@@ -531,6 +567,57 @@ export class AppStoreConnectClient {
   }
 
   /**
+   * Read every availability record of an app, each with its territory list.
+   *
+   * This is the full read used by `get_app_availability`. The write path
+   * uses `getAppAvailability` instead, because it refuses an app with more
+   * than one record.
+   */
+  async listAppAvailabilities(appId: string): Promise<AppAvailabilityRead> {
+    const { data, included, complete: recordsComplete } = await this.getAllPages(
+      `/v1/apps/${encodeURIComponent(appId)}/appAvailabilityV2` +
+        '?include=territoryAvailabilities&limit[territoryAvailabilities]=50',
+    );
+
+    if (data.length === 0) {
+      return { records: [], recordIds: [], complete: recordsComplete };
+    }
+
+    const territoriesById = indexById(included, 'territories');
+
+    // The availability record is repeated on every page of the include, so
+    // the same id can appear more than once. Only the distinct ids count.
+    const recordIds: string[] = [];
+    for (const raw of data) {
+      const id = idOf(raw);
+      if (id && !recordIds.includes(id)) recordIds.push(id);
+    }
+
+    const records: AppAvailabilityDetail[] = [];
+    let complete = recordsComplete;
+
+    for (const raw of data) {
+      const availabilityId = idOf(raw);
+      const attributes = attributesOf(raw);
+
+      const territoryAvailabilities = await this.listTerritoryAvailabilities(
+        availabilityId,
+        territoriesById,
+      );
+
+      complete = complete && territoryAvailabilities.complete;
+
+      records.push({
+        id: availabilityId,
+        availableInNewTerritories: bool(attributes.availableInNewTerritories),
+        territories: territoryAvailabilities.territories,
+      });
+    }
+
+    return { records, recordIds, complete };
+  }
+
+  /**
    * Read the availability of an app.
    *
    * Two endpoints are involved:
@@ -550,43 +637,58 @@ export class AppStoreConnectClient {
    * for the availability record itself and for `availableInNewTerritories`.
    *
    * Every page of both endpoints is followed, so the result holds every
-   * territory of the app and not only the first page.
+   * territory of the app and not only the first page. When a page budget
+   * stops the reading, the result says so through `complete: false`.
+   *
+   * When the app holds more than one availability record, only the first one
+   * is resolved with its territory list. The write path refuses that case,
+   * because it cannot say which record the change belongs to.
    */
-  async getAppAvailability(appId: string): Promise<AppAvailabilityDetail[]> {
+  async getAppAvailability(appId: string): Promise<AppAvailabilityRead> {
     // The `include=territoryAvailabilities` of the v1 endpoint has its own
     // `links.next`, because the limit of 50 applies to the included side of
     // the response. The pages of the include are followed, so the territory
     // data of the availability record is complete.
-    const { data, included } = await this.getAllPages(
+    const { data, included, complete: recordsComplete } = await this.getAllPages(
       `/v1/apps/${encodeURIComponent(appId)}/appAvailabilityV2` +
         '?include=territoryAvailabilities&limit[territoryAvailabilities]=50',
     );
 
     if (data.length === 0) {
-      return [];
+      return { records: [], recordIds: [], complete: recordsComplete };
     }
 
     const territoriesById = indexById(included, 'territories');
 
-    const results: AppAvailabilityDetail[] = [];
-
+    const recordIds: string[] = [];
     for (const raw of data) {
-      const availabilityId = idOf(raw);
-      const attributes = attributesOf(raw);
-
-      const territoryAvailabilities = await this.listTerritoryAvailabilities(
-        availabilityId,
-        territoriesById,
-      );
-
-      results.push({
-        id: availabilityId,
-        availableInNewTerritories: bool(attributes.availableInNewTerritories),
-        territories: territoryAvailabilities,
-      });
+      const id = idOf(raw);
+      if (id && !recordIds.includes(id)) recordIds.push(id);
     }
 
-    return results;
+    // Only the first record is resolved. An app with more than one record
+    // has an ambiguous scope, and the write path refuses it before it reads
+    // the territories of the other records.
+    const raw = data[0];
+    const availabilityId = idOf(raw);
+    const attributes = attributesOf(raw);
+
+    const territoryAvailabilities = await this.listTerritoryAvailabilities(
+      availabilityId,
+      territoriesById,
+    );
+
+    const complete = recordsComplete && territoryAvailabilities.complete;
+
+    const records: AppAvailabilityDetail[] = [
+      {
+        id: availabilityId,
+        availableInNewTerritories: bool(attributes.availableInNewTerritories),
+        territories: territoryAvailabilities.territories,
+      },
+    ];
+
+    return { records, recordIds, complete };
   }
 
   /**
@@ -595,14 +697,17 @@ export class AppStoreConnectClient {
    * `GET /v2/appAvailabilities/{id}/territoryAvailabilities`. The endpoint
    * returns up to 200 resources per page, and `links.next` points at the
    * following page, so the whole list is collected by following it.
+   *
+   * The `complete` flag is false when a page was left unread, which means
+   * the territory list is partial.
    */
   private async listTerritoryAvailabilities(
     availabilityId: string,
     territoriesById: Map<string, Record<string, unknown>>,
-  ): Promise<TerritoryAvailabilityDetail[]> {
-    if (!availabilityId) return [];
+  ): Promise<{ territories: TerritoryAvailabilityDetail[]; complete: boolean }> {
+    if (!availabilityId) return { territories: [], complete: false };
 
-    const { data, included } = await this.getAllPages(
+    const { data, included, complete } = await this.getAllPages(
       `/v2/appAvailabilities/${encodeURIComponent(availabilityId)}/territoryAvailabilities` +
         '?include=territory&limit=200',
     );
@@ -613,7 +718,7 @@ export class AppStoreConnectClient {
       if (id) territoryIndex.set(id, territory);
     }
 
-    return data.map((raw) => {
+    const territories = data.map((raw) => {
       const attributes = attributesOf(raw);
       const territoryId = relationshipIdOf(raw, 'territory');
       const territory = territoryIndex.get(territoryId);
@@ -634,6 +739,8 @@ export class AppStoreConnectClient {
           : [],
       } satisfies TerritoryAvailabilityDetail;
     });
+
+    return { territories, complete };
   }
 
   /**

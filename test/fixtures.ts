@@ -40,6 +40,7 @@ export class FakeAppStoreApi {
   readonly bodies: unknown[] = [];
   private readonly routes: Map<string, (url: URL) => unknown> = new Map();
   private readonly exactUrls: Map<string, () => unknown> = new Map();
+  private readonly urlPrefixes: Map<string, () => unknown> = new Map();
 
   /** Register a JSON body for a path prefix. */
   on(pathPrefix: string, body: unknown): this {
@@ -98,6 +99,21 @@ export class FakeAppStoreApi {
   }
 
   /**
+   * Register a response for every URL that starts with a prefix.
+   *
+   * The paginated endpoints build the URL of the next page from a cursor, so
+   * the exact URL of every page is not known in advance. This method matches
+   * on the start of the URL, query string included, and it answers every
+   * page of the endpoint.
+   */
+  onUrlPrefix(urlPrefix: string, body: unknown): this {
+    this.urlPrefixes.set(urlPrefix, () =>
+      typeof body === 'function' ? (body as () => unknown)() : body,
+    );
+    return this;
+  }
+
+  /**
    * Register a binary response for a path prefix.
    *
    * The sales report is served as a gzipped TSV, so it cannot travel through
@@ -138,6 +154,14 @@ export class FakeAppStoreApi {
       const exact = this.exactUrls.get(url);
       if (exact) {
         return this.respond(exact(), url);
+      }
+
+      // A URL prefix match comes next: it answers every page of a paginated
+      // endpoint, because the cursor of each page is not known in advance.
+      for (const [prefix, handler] of this.urlPrefixes) {
+        if (url.startsWith(prefix)) {
+          return this.respond(handler(), url);
+        }
       }
 
       for (const [prefix, handler] of this.routes) {

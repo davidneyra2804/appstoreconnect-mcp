@@ -518,12 +518,12 @@ async function dispatch(
 
     case 'get_app_availability': {
       const appId = String(args.appId);
-      const availabilities = await client.getAppAvailability(appId);
-      if (availabilities.length === 0) {
+      const read = await client.listAppAvailabilities(appId);
+      if (read.records.length === 0) {
         return `No availability found for app ${appId}.`;
       }
 
-      const blocks = availabilities.map((availability) => {
+      const blocks = read.records.map((availability) => {
         const lines = [
           `Availability id: ${availability.id}`,
           `Available in new territories: ${availability.availableInNewTerritories ? 'yes' : 'no'}`,
@@ -554,7 +554,12 @@ async function dispatch(
         return lines.join('\n');
       });
 
-      return `Availability for app ${appId}:\n\n${blocks.join('\n\n')}`;
+      const incomplete = read.complete
+        ? ''
+        : '\n\nWarning: the territory list is incomplete. App Store Connect still had more ' +
+          'pages when the page budget ran out, so some territories are missing from this answer.';
+
+      return `Availability for app ${appId}:\n\n${blocks.join('\n\n')}${incomplete}`;
     }
 
     case 'get_in_app_purchases': {
@@ -615,9 +620,37 @@ async function dispatch(
       const confirm = args.confirm === true;
       const requestedTerritories = parseTerritoryList(args.territories);
 
-      const availabilities = await client.getAppAvailability(appId);
+      const read = await client.getAppAvailability(appId);
+      const availabilities = read.records;
+
       if (availabilities.length === 0) {
         return `No availability found for app ${appId}. Nothing to change.`;
+      }
+
+      // Guard: an app can hold more than one availability record, for example
+      // during a pre-order period. The old code took the first one silently,
+      // which means the write could hit the wrong record and leave the other
+      // one untouched. The scope of the change would be ambiguous, so the
+      // write is refused instead.
+      if (read.recordIds.length > 1) {
+        throw new ToolInputError(
+          `App ${appId} has ${read.recordIds.length} availability records ` +
+            `(${read.recordIds.join(', ')}). ` +
+            'The scope of the change would be ambiguous, so nothing was written. ' +
+            'Call get_app_availability to see every record.',
+        );
+      }
+
+      // Guard: a partial territory list cannot decide which territories exist,
+      // and it cannot prove that the untouched territories keep their state.
+      // The write is refused until the whole list is read.
+      if (!read.complete) {
+        throw new ToolInputError(
+          `The territory list of app ${appId} is incomplete: App Store Connect still had ` +
+            'more pages when the page budget ran out. Nothing was written, because a partial ' +
+            'list cannot say which territories exist. Read the availability again, or raise the ' +
+            'page budget of the client, and retry.',
+        );
       }
 
       const availability = availabilities[0];
@@ -691,6 +724,15 @@ async function dispatch(
         );
       }
 
+      // Guard: the real write is disabled by default. The Apple documentation
+      // does not describe how to take a published app out of sale through the
+      // API, nor whether the request replaces or merges the existing
+      // availability, so the write stays off until that contract is known.
+      // The plan below is the simulation of the change that was not applied.
+      if (!config.availabilityWriteEnabled) {
+        return renderAvailabilityWriteDisabled(appId, action, changes, changed, targets.length);
+      }
+
       await client.createAppAvailability(buildAvailabilityRequest(
         appId,
         availability.id,
@@ -709,7 +751,7 @@ async function dispatch(
       // Read the state again, so the answer shows what Apple actually stored.
       const after = await client.getAppAvailability(appId);
       const afterTerritories = new Map<string, boolean>();
-      for (const record of after) {
+      for (const record of after.records) {
         for (const territory of record.territories) {
           if (territory.territory) afterTerritories.set(territory.territory, territory.available);
         }
@@ -802,6 +844,47 @@ function buildAvailabilityRequest(
       },
     })),
   };
+}
+
+/** Render the answer of a `set_app_availability` call whose write is disabled. */
+function renderAvailabilityWriteDisabled(
+  appId: string,
+  action: string,
+  changes: { territory: string; before: boolean; after: boolean; changed: boolean }[],
+  changed: { territory: string }[],
+  targetCount: number,
+): string {
+  const verb = action === 'remove' ? 'remove from sale' : 'restore to sale';
+
+  const lines = [
+    `WRITE DISABLED: nothing was written for app ${appId}.`,
+    'The write of set_app_availability is disabled by default, even with "confirm": true.',
+    'Reason: the Apple documentation does not describe how to take a published app out of sale ' +
+      'through the API, nor whether POST /v2/appAvailabilities replaces or merges the existing ' +
+      'availability. The write is therefore not verified against the contract of Apple.',
+    'To enable it, set APPSTORE_ENABLE_AVAILABILITY_WRITE=1 in the environment of the server. ' +
+      'That flag is experimental: it enables a call that was never checked against the live API.',
+    '',
+    'SIMULATION of the change that was not applied:',
+    `Action: ${action} (${verb}).`,
+    `Territories selected: ${targetCount}.`,
+    `Territories that would change: ${changed.length}.`,
+  ];
+
+  if (changed.length === 0) {
+    lines.push('No territory would change: they already hold the requested state.');
+  } else {
+    for (const change of changes) {
+      const state = change.changed
+        ? `${change.before ? 'available' : 'not available'} → ${change.after ? 'available' : 'not available'}`
+        : `already ${change.after ? 'available' : 'not available'}`;
+      lines.push(`  • ${change.territory}: ${state}`);
+    }
+  }
+
+  lines.push('', 'Read the state with get_app_availability, or change it in the App Store Connect UI.');
+
+  return lines.join('\n');
 }
 
 /** Render the dry-run plan of a `set_app_availability` call. */

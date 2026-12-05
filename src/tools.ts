@@ -392,11 +392,18 @@ export const TOOLS: ToolDefinition[] = [
     name: 'set_app_availability',
     description:
       'Take an app out of sale or put it back on sale, in one territory, in several territories, ' +
-      'or in every territory. Writes to App Store Connect. ' +
+      'or in every territory. ' +
+      'The write is DISABLED by default: the server never calls the API, not even with ' +
+      '"confirm": true, because the Apple documentation does not describe how to take a ' +
+      'published app out of sale through the API. The answer states that the write is disabled ' +
+      'and shows the plan (before and after) as a simulation. ' +
       'Without "confirm": true the call is a dry run: it reads the current availability, reports ' +
       'the plan and the territories that would change, and writes nothing. ' +
-      'With "confirm": true it applies the change and returns the state of every territory before ' +
+      'With "confirm": true and the experimental flag APPSTORE_ENABLE_AVAILABILITY_WRITE=1 in the ' +
+      'server environment it applies the change and returns the state of every territory before ' +
       'and after. ' +
+      'The write is refused when the app has more than one availability record or when the ' +
+      'territory list could not be read completely. ' +
       'Never deletes the app and never changes the price.',
     inputSchema: {
       type: 'object',

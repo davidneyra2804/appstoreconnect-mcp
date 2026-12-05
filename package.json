@@ -1,7 +1,7 @@
 {
   "name": "@davidneyra2804/appstoreconnect-mcp",
   "version": "0.3.1",
-  "description": "MCP stdio server for the Apple App Store Connect API, with 12 read tools for apps, TestFlight, reviews, sales, pricing and analytics, and one write tool for app availability",
+  "description": "MCP stdio server for the Apple App Store Connect API, with 12 read tools for apps, TestFlight, reviews, sales, pricing and analytics, and one write tool for app availability whose write is disabled by default",
   "main": "dist/server.js",
   "type": "module",
   "mcpName": "io.github.davidneyra2804/appstoreconnect-mcp",

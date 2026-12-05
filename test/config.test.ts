@@ -104,6 +104,46 @@ describe('configuration', () => {
   });
 });
 
+describe('the availability write flag', () => {
+  const base = {
+    APPLE_KEY_ID: 'K',
+    APPLE_ISSUER_ID: 'I',
+    APPLE_PRIVATE_KEY: 'key',
+  } as NodeJS.ProcessEnv;
+
+  it('leaves the write disabled when the variable is not given', () => {
+    const config = loadConfig(base);
+    assert.equal(config.availabilityWriteEnabled, undefined);
+  });
+
+  it('leaves the write disabled when the variable is empty', () => {
+    const config = loadConfig({ ...base, APPSTORE_ENABLE_AVAILABILITY_WRITE: '' });
+    assert.equal(config.availabilityWriteEnabled, undefined);
+  });
+
+  it('enables the write for 1, true and yes', () => {
+    for (const value of ['1', 'true', 'TRUE', 'yes', 'Yes']) {
+      const config = loadConfig({ ...base, APPSTORE_ENABLE_AVAILABILITY_WRITE: value });
+      assert.equal(
+        config.availabilityWriteEnabled,
+        true,
+        `The value ${value} must enable the write`,
+      );
+    }
+  });
+
+  it('leaves the write disabled for any other value', () => {
+    for (const value of ['0', 'false', 'no', 'maybe', '2', 'on']) {
+      const config = loadConfig({ ...base, APPSTORE_ENABLE_AVAILABILITY_WRITE: value });
+      assert.equal(
+        config.availabilityWriteEnabled,
+        undefined,
+        `The value ${value} must not enable the write`,
+      );
+    }
+  });
+});
+
 describe('redaction', () => {
   it('never prints a secret value', () => {
     const secret = 'super-secret-private-key-material';

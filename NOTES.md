@@ -23,11 +23,15 @@ An MCP server for the public App Store Connect API, using a local stdio transpor
 | `get_app_availability` (availability) | |
 | `get_in_app_purchases` (in-app purchases) | |
 | `get_analytics` (analytics report requests) | |
-| `set_app_availability` (one write: take an app out of sale, or put it back) | |
+| `set_app_availability` (one write: take an app out of sale, or put it back. **Disabled by default**) | |
 
 Every tool reads with `GET`, except `set_app_availability`, which writes with a single
 `POST /v2/appAvailabilities`. The client has no generic request method: `createAppAvailability`
 is the only code path that can send a non-`GET` verb, so no other write can be expressed.
+
+That single write is **disabled by default**. It is enabled only by
+`APPSTORE_ENABLE_AVAILABILITY_WRITE=1`, because the Apple documentation does not describe how
+to take a published app out of sale through the API. See section 7.
 
 ---
 
@@ -87,6 +91,12 @@ limited to that app.
 The server rejects `APPLE_APP_STORE_ID` at startup and tells you which variable to use. The old
 name was ambiguous because the documentation referred to the App Store ID while the tools identified
 apps by `id`. Requiring the correct variable avoids rejecting the app you intended to allow.
+
+### The write switch
+
+`APPSTORE_ENABLE_AVAILABILITY_WRITE` is the only variable that is not a credential or a scope.
+It is **off by default** and it controls the single write of the server, `set_app_availability`.
+See section 7 for what it does and why it exists.
 
 ---
 
@@ -203,7 +213,9 @@ not only the first page.
 - The app can have **more than one** availability record, for example during a pre-order period.
   The tool returns a list to cover this case.
 - The page budget of the client is `maxPages` (10 by default). A territory list longer than that
-  many pages is truncated and the client logs a warning.
+  many pages is truncated, the client logs a warning, and the answer of the tool ends with a
+  warning that the territory list is incomplete. The write path of `set_app_availability`
+  refuses to write when the list is incomplete.
 
 ### `get_in_app_purchases`
 
@@ -274,12 +286,18 @@ produced (`APP_USAGE`, `APP_STORE_ENGAGEMENT`, `COMMERCE`, `FRAMEWORK_USAGE`, `P
 The one write of the server. It changes whether an app is **on sale** in one territory, in
 several, or in every territory of the app.
 
+**The write is disabled by default.** The tool never calls `POST /v2/appAvailabilities`,
+not even with `confirm: true`. It answers that the write is disabled, explains why, and
+shows the plan (before and after) as a **simulation**. The write is enabled only by the
+experimental environment variable `APPSTORE_ENABLE_AVAILABILITY_WRITE=1`.
+
 | | |
 | --- | --- |
 | Read endpoints | `GET /v1/apps/{id}/appAvailabilityV2`, `GET /v2/appAvailabilities/{id}/territoryAvailabilities` |
 | Write endpoint | `POST /v2/appAvailabilities` |
 | Body schema | `AppAvailabilityV2CreateRequest` |
 | Scope | The API key's role needs *Edit app pricing and availability* |
+| Write switch | `APPSTORE_ENABLE_AVAILABILITY_WRITE=1` (**experimental**, off by default) |
 
 | Argument | Required | Description |
 | --- | --- | --- |
@@ -295,10 +313,64 @@ several, or in every territory of the app.
    an empty `territories` list is rejected, and the app must be inside the configured scope.
 3. Without `confirm: true` it returns the **plan** and writes nothing. A dry run sends no
    request body at all.
-4. With `confirm: true` it **writes** `POST /v2/appAvailabilities` and then **reads the state
-   again**, so the answer shows the state of every territory **before and after**.
+4. With `confirm: true` and the write switch off it returns the **simulation** of the change
+   and writes nothing.
+5. With `confirm: true` and the write switch on it **writes**
+   `POST /v2/appAvailabilities` and then **reads the state again**, so the answer shows the
+   state of every territory **before and after**.
 
 The tool never deletes the app and never changes the price.
+
+### Why the write is disabled by default
+
+The Apple documentation for `POST /v2/appAvailabilities` titles the endpoint *Create an app
+pre-order* (*Create an app pre-order and set the expected app release date*). The
+documentation does **not** describe, in words:
+
+- how to **take a published app out of sale** through the API;
+- whether the request **replaces** the whole availability configuration or **merges** it
+  with the existing one;
+- which errors it returns, nor which API key role it needs.
+
+The App Store Connect help describes *Remove App From Sale* only in the **web interface**,
+for the roles **Account Holder**, **Admin** and **App Manager**. The write of this server
+is therefore **not verified against the contract of Apple**: it exists, it is guarded and it
+is tested, but it is not proven that it does what the name of the tool says.
+
+For that reason the write is **off by default**, and the default answer is a simulation.
+The switch is **experimental** and it exists so that the behaviour can be observed against a
+real account before the contract is confirmed.
+
+### The write switch
+
+The switch is the environment variable `APPSTORE_ENABLE_AVAILABILITY_WRITE`:
+
+| Value | Effect |
+| --- | --- |
+| Not set, or empty | The write stays disabled. The tool answers with the simulation |
+| `1`, `true`, `yes` (any case) | The write is enabled, and the tool applies it with `confirm: true` |
+| Any other value (`0`, `false`, `no`, `on`, …) | The write stays disabled |
+
+The value is read strictly, so a mistyped variable never enables a write that nobody
+intended. The state of the switch is written to the start-up log of the server
+(`availabilityWriteEnabled`).
+
+### The guards that refuse the write
+
+Every guard below prevents the `POST`, and every guard has a test that proves it.
+
+| Guard | Reason |
+| --- | --- |
+| The write switch is off | The write is not verified against the contract of Apple |
+| `confirm` is not exactly `true` | The call is a dry run. A string `"true"` is rejected by the argument validation |
+| The app has **more than one availability record** | The scope of the change would be ambiguous. The old code took `availabilities[0]` silently, which could hit the wrong record and leave the other one untouched |
+| The **territory list is incomplete** | A partial list cannot say which territories exist, and it cannot prove that the untouched territories keep their state. The list is partial when the page budget runs out with a page still pending |
+| The territory code is unknown | The app has no availability in that territory |
+| The `territories` list is empty | An empty list would be read as *every territory* |
+| The app is outside the configured scope | The scope of the server forbids that app |
+
+The read of `get_app_availability` warns when the territory list is incomplete, so a
+partial answer is never presented as a whole one.
 
 **The body**
 
@@ -372,23 +444,42 @@ team; an Individual key only reaches the apps of the user who created it.
 
 The Apple documentation for `POST /v2/appAvailabilities` describes the endpoint as *Create an
 app pre-order* and does not state, in words, whether the request **replaces** the whole
-availability configuration or **merges** it with the existing one. The implementation is built
-for the merge behaviour: it sends only the territories that change, always with the current
-`availableInNewTerritories`, and always with the ids of the existing territory availability
-resources. That matches the behaviour of the App Store Connect UI, where changing the
-availability of one territory leaves the others untouched. It was **not** verified against the
-live API, because doing so would change the availability of a real app.
+availability configuration or **merges** it with the existing one. It does not describe how to
+take a **published** app out of sale, nor which API key role the endpoint needs. The
+implementation is built for the merge behaviour: it sends only the territories that change,
+always with the current `availableInNewTerritories`, and always with the ids of the existing
+territory availability resources. That matches the behaviour of the App Store Connect UI,
+where changing the availability of one territory leaves the others untouched. It was **not**
+verified against the live API, because doing so would change the availability of a real app.
+
+That is why the write is **disabled by default**. The guards, the plan and the simulation are
+tested, but the behaviour against the live API is **pending**.
 
 **Limitations**
 
 - The write only changes the `available` flag. It does not change the price, the release date,
   the pre-order state, or the content statuses.
-- The tool operates on the **first** availability record of the app. An app with more than one
-  record (for example during a pre-order period) has the other records left untouched.
+- The write is **disabled by default**. It needs `APPSTORE_ENABLE_AVAILABILITY_WRITE=1`, and
+  that switch is **experimental**.
+- The tool refuses the write when the app has **more than one availability record**. The scope
+  of the change would be ambiguous, and the other records would be left untouched.
+- The tool refuses the write when the territory list could not be read **completely**. A
+  partial list cannot say which territories exist.
 - The plan and the result list only the **selected** territories. To see the whole territory
   list, call `get_app_availability`.
 - The dry run reports the plan but does not reserve anything: the state can change between the
   dry run and the confirmed call.
+
+**What is pending**
+
+- Confirm with Apple, or against a real account, whether `POST /v2/appAvailabilities` takes a
+  published app out of sale, and whether it replaces or merges the existing availability.
+- Confirm the API key role that the endpoint requires. The documentation names *Edit app
+  pricing and availability*, but it does not name the role for a write of this kind.
+- Confirm the errors the endpoint returns, and turn them into precise messages.
+- Once the contract is confirmed, the write can leave the experimental switch and become
+  normal, and the guard for the multiple availability record can be resolved by letting the
+  caller choose the record.
 
 **Official references for the key role**
 

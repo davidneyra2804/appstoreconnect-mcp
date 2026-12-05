@@ -6,12 +6,14 @@
 
 An MCP (Model Context Protocol) server for Apple's App Store Connect API, with **13 tools**:
 **12 read** and **1 write** (`set_app_availability`, which takes an app out of sale or puts it
-back on sale). The local **stdio** transport connects to **Claude Desktop**, **Cursor**,
-**Windsurf**, or any other MCP client.
+back on sale). The write of that tool is **disabled by default**, because the Apple
+documentation does not describe how to take a published app out of sale through the API. The
+local **stdio** transport connects to **Claude Desktop**, **Cursor**, **Windsurf**, or any
+other MCP client.
 
 📦 **npm**: [`@davidneyra2804/appstoreconnect-mcp`](https://www.npmjs.com/package/@davidneyra2804/appstoreconnect-mcp)
 🍎 **Data**: apps, App Store versions, TestFlight builds, beta groups, reviews, sales reports, app information, pricing, availability, in-app purchases, and analytics
-✏️ **Writes**: one, and only one: `set_app_availability`, which changes the availability of an app by territory. It is a dry run unless you confirm it.
+✏️ **Writes**: one, and only one: `set_app_availability`, which changes the availability of an app by territory. **The write is disabled by default**: it needs `APPSTORE_ENABLE_AVAILABILITY_WRITE=1` and a `confirm: true`.
 🔑 **Credentials**: App Store Connect API key (`.p8`), pasted inline as `APPLE_PRIVATE_KEY`
 📄 **License**: MIT — [LICENSE](LICENSE) and [NOTICE](NOTICE)
 
@@ -71,7 +73,8 @@ If both are set, `APPLE_PRIVATE_KEY` takes precedence.
 
 ## 🛠️ Tools
 
-12 of the 13 tools are read-only. The one write is `set_app_availability`.
+12 of the 13 tools are read-only. The one write is `set_app_availability`, and its write is
+**disabled by default** (see the section below).
 
 | Tool | Arguments | Returns |
 | --- | --- | --- |
@@ -87,7 +90,7 @@ If both are set, `APPLE_PRIVATE_KEY` takes precedence.
 | `get_app_availability` | `appId` | Availability by territory: whether the app is available, release date, pre-order details, and content statuses |
 | `get_in_app_purchases` | `appId` | In-app purchases: name, product ID, type, and status |
 | `get_analytics` | `appId` | App analytics report requests and the reports they produced |
-| `set_app_availability` | `appId`, `action` (`remove`\|`restore`), `territories` (optional), `confirm` (optional) | Takes an app out of sale or puts it back on sale, by territory. Dry run without `confirm` |
+| `set_app_availability` | `appId`, `action` (`remove`\|`restore`), `territories` (optional), `confirm` (optional) | Takes an app out of sale or puts it back on sale, by territory. The write is disabled by default: without `confirm` it is a dry run, and without `APPSTORE_ENABLE_AVAILABILITY_WRITE=1` it only simulates the change |
 
 ---
 
@@ -95,6 +98,13 @@ If both are set, `APPLE_PRIVATE_KEY` takes precedence.
 
 The one write of the server. It changes whether an app is on sale in one territory, in
 several, or in every territory of the app.
+
+> ⚠️ **The write is disabled by default.** The server never calls the App Store Connect API
+> for this tool, not even with `"confirm": true`. It answers that the write is disabled and
+> shows the plan (before and after) as a **simulation**. The reason: the Apple documentation
+> does not describe how to take a published app out of sale through the API, nor whether
+> `POST /v2/appAvailabilities` replaces or merges the existing availability. The write is
+> therefore **not verified against the contract of Apple**.
 
 | Argument | Required | Description |
 | --- | --- | --- |
@@ -104,10 +114,46 @@ several, or in every territory of the app.
 | `confirm` | No | Must be exactly `true` to apply the change |
 
 Without `confirm: true` the call is a **dry run**: it reads the current availability and
-returns the plan, and it writes nothing. With `confirm: true` it applies the change and
-returns the state of every territory **before and after**.
+returns the plan, and it writes nothing. With `confirm: true` and the experimental flag
+`APPSTORE_ENABLE_AVAILABILITY_WRITE=1` it applies the change and returns the state of every
+territory **before and after**.
 
 The tool never deletes the app and never changes the price.
+
+### Enabling the write (experimental)
+
+Set `APPSTORE_ENABLE_AVAILABILITY_WRITE=1` in the environment of the server:
+
+```json
+{
+  "mcpServers": {
+    "appstoreconnect": {
+      "command": "npx",
+      "args": ["-y", "@davidneyra2804/appstoreconnect-mcp"],
+      "env": {
+        "APPLE_KEY_ID": "TU_KEY_ID",
+        "APPLE_ISSUER_ID": "TU_ISSUER_ID",
+        "APPLE_PRIVATE_KEY": "[REDACTED PRIVATE KEY]",
+        "APPSTORE_ENABLE_AVAILABILITY_WRITE": "1"
+      }
+    }
+  }
+}
+```
+
+The flag is **experimental**: it enables a call that was never checked against the live API.
+Only `1`, `true` and `yes` turn it on; every other value, including an empty one, leaves the
+write disabled.
+
+### When the write is refused
+
+Even with the flag on, the tool refuses to write and explains why when:
+
+- the app has **more than one availability record** (for example during a pre-order period),
+  because the scope of the change would be ambiguous;
+- the **territory list could not be read completely**, because a partial list cannot say
+  which territories exist;
+- the app is **outside the configured scope**, or the territory code is unknown.
 
 **API key role.** The write needs an API key whose role holds the *Edit app pricing and
 availability* permission: **Account Holder**, **Admin** or **App Manager**. A key with any
@@ -179,7 +225,8 @@ npm test
 
 ## 🔒 Guarantees
 
-- **One write, declared.** The inventory lives in `src/tools.ts`. The test suite checks that the registered tools match it exactly and that the only write is the one declared in `WRITE_TOOLS` (`set_app_availability`). The client has no generic request method: the only write path is a dedicated method for `POST /v2/appAvailabilities`.
+- **One write, declared, and disabled by default.** The inventory lives in `src/tools.ts`. The test suite checks that the registered tools match it exactly and that the only write is the one declared in `WRITE_TOOLS` (`set_app_availability`). The client has no generic request method: the only write path is a dedicated method for `POST /v2/appAvailabilities`.
+- **The write does not happen by accident.** `set_app_availability` sends no `POST` unless the call carries `confirm: true` **and** the environment sets `APPSTORE_ENABLE_AVAILABILITY_WRITE=1`. It also refuses the write when the app has more than one availability record, when the territory list could not be read completely, when the territory code is unknown, and when the app is outside the configured scope. Each guard has a test that proves no `POST` is sent.
 - **Scope checks precede API requests.** If you restrict the server to one app, it checks the scope before calling the API.
 - **The protocol owns `stdout`.** Diagnostics and traces go to `stderr`, and the server redacts secrets before writing logs.
 
