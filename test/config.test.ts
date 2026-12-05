@@ -111,34 +111,20 @@ describe('the availability write flag', () => {
     APPLE_PRIVATE_KEY: 'key',
   } as NodeJS.ProcessEnv;
 
-  it('leaves the write disabled when the variable is not given', () => {
-    const config = loadConfig(base);
-    assert.equal(config.availabilityWriteEnabled, undefined);
-  });
+  it('exposes no configuration that could enable a write', () => {
+    // The experimental variable of the previous candidate is ignored. The
+    // configuration object has no field for it, so no value of the variable
+    // can turn a write on.
+    for (const value of ['1', 'true', 'TRUE', 'yes', 'Yes', '0', 'false', '']) {
+      const config = loadConfig({
+        ...base,
+        APPSTORE_ENABLE_AVAILABILITY_WRITE: value,
+      });
 
-  it('leaves the write disabled when the variable is empty', () => {
-    const config = loadConfig({ ...base, APPSTORE_ENABLE_AVAILABILITY_WRITE: '' });
-    assert.equal(config.availabilityWriteEnabled, undefined);
-  });
-
-  it('enables the write for 1, true and yes', () => {
-    for (const value of ['1', 'true', 'TRUE', 'yes', 'Yes']) {
-      const config = loadConfig({ ...base, APPSTORE_ENABLE_AVAILABILITY_WRITE: value });
       assert.equal(
-        config.availabilityWriteEnabled,
-        true,
-        `The value ${value} must enable the write`,
-      );
-    }
-  });
-
-  it('leaves the write disabled for any other value', () => {
-    for (const value of ['0', 'false', 'no', 'maybe', '2', 'on']) {
-      const config = loadConfig({ ...base, APPSTORE_ENABLE_AVAILABILITY_WRITE: value });
-      assert.equal(
-        config.availabilityWriteEnabled,
+        (config as unknown as Record<string, unknown>).availabilityWriteEnabled,
         undefined,
-        `The value ${value} must not enable the write`,
+        `The value ${value} must not enable a write`,
       );
     }
   });

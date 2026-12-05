@@ -1,9 +1,14 @@
 /**
- * Availability: the corrected `get_app_availability` and the new
- * `set_app_availability` write tool.
+ * Availability: the corrected `get_app_availability` and the `set_app_availability`
+ * simulation tool.
  *
  * Driven by fixtures; no network and no real credentials. The availability of
  * a real app is never changed by this suite.
+ *
+ * The central guarantee of this file: the simulation NEVER sends a write
+ * request, not even with `"confirm": true` and the experimental environment
+ * variable present. The write path does not exist in this candidate, so the
+ * test asserts zero non-GET requests instead of asserting a flag.
  */
 
 import assert from 'node:assert/strict';
@@ -24,13 +29,21 @@ import {
 
 const BASE_URL = 'https://api.appstoreconnect.apple.com';
 
+/**
+ * The experimental variable of the previous candidate.
+ *
+ * It is set here on purpose: the guarantee must hold even when the
+ * environment carries the flag that used to enable the write. The server
+ * ignores it, because the write path does not exist.
+ */
+const EXPERIMENTAL_ENV = 'APPSTORE_ENABLE_AVAILABILITY_WRITE';
+
 async function connect(
   api: FakeAppStoreApi,
   config: {
     bundleId?: string;
     appId?: string;
     appStoreSku?: string;
-    availabilityWriteEnabled?: boolean;
   } = {},
 ): Promise<{ client: Client; server: { close: () => Promise<void> } }> {
   const { privateKey } = makeTestKeyPair();
@@ -71,6 +84,25 @@ function textOf(result: unknown): string {
 /** Register the availability record of an app. */
 function withAvailability(api: FakeAppStoreApi, appId = '1234567890'): void {
   api.onDocument(`/v1/apps/${appId}/appAvailabilityV2`, [appAvailabilityFixture()]);
+}
+
+/**
+ * Assert that the API received no write request at all.
+ *
+ * Every verb must be GET, and no request may carry a body.
+ */
+function assertNoWrite(api: FakeAppStoreApi, context: string): void {
+  const writes = api.verbs.filter((verb) => verb !== 'GET');
+  assert.deepEqual(
+    writes,
+    [],
+    `${context}: the simulation must not send any write request, but it sent ${writes.join(', ')}`,
+  );
+  assert.equal(
+    api.bodies.length,
+    0,
+    `${context}: the simulation must not send a request body`,
+  );
 }
 
 describe('get_app_availability limits', () => {
@@ -215,686 +247,71 @@ describe('get_app_availability pagination', () => {
   });
 });
 
-describe('set_app_availability without confirmation', () => {
-  it('writes nothing and returns the plan', async () => {
-    const api = new FakeAppStoreApi();
-    withAvailability(api);
-    api.onDocumentWithIncluded(
-      '/v2/appAvailabilities/av1/territoryAvailabilities',
-      [territoryAvailabilityFor('USA', 'ta1'), territoryAvailabilityFor('ESP', 'ta2')],
-      [territoryFixture(), territoryFixture()],
-    );
-
-    const { client, server } = await connect(api);
-    const result = await client.callTool({
-      name: 'set_app_availability',
-      arguments: { appId: '1234567890', action: 'remove', territories: ['USA'] },
-    });
-
-    assert.notEqual(result.isError, true);
-    const text = textOf(result);
-    assert.match(text, /DRY RUN/);
-    assert.match(text, /USA: available → not available/);
-    assert.doesNotMatch(text, /ESP/, 'Only the selected territories belong in the plan');
-    assert.match(text, /"confirm": true/);
-
-    assert.deepEqual(
-      api.verbs,
-      api.verbs.filter((verb) => verb === 'GET'),
-      'A dry run must not send a write request',
-    );
-    assert.equal(
-      api.bodies.length,
-      0,
-      'A dry run must not send a request body',
-    );
-
-    await client.close();
-    await server.close();
-  });
-
-  it('writes nothing when confirm is false', async () => {
-    const api = new FakeAppStoreApi();
-    withAvailability(api);
-    api.onDocumentWithIncluded(
-      '/v2/appAvailabilities/av1/territoryAvailabilities',
-      [territoryAvailabilityFor('USA', 'ta1')],
-      [territoryFixture()],
-    );
-
-    const { client, server } = await connect(api);
-    const result = await client.callTool({
-      name: 'set_app_availability',
-      arguments: { appId: '1234567890', action: 'remove', confirm: false },
-    });
-
-    assert.notEqual(result.isError, true);
-    assert.match(textOf(result), /DRY RUN/);
-    assert.equal(
-      api.verbs.filter((verb) => verb !== 'GET').length,
-      0,
-      'confirm: false must not send a write request',
-    );
-
-    await client.close();
-    await server.close();
-  });
-
-  it('writes nothing when confirm is a string', async () => {
-    const api = new FakeAppStoreApi();
-    withAvailability(api);
-    api.onDocumentWithIncluded(
-      '/v2/appAvailabilities/av1/territoryAvailabilities',
-      [territoryAvailabilityFor('USA', 'ta1')],
-      [territoryFixture()],
-    );
-
-    const { client, server } = await connect(api);
-    const result = await client.callTool({
-      name: 'set_app_availability',
-      arguments: {
-        appId: '1234567890',
-        action: 'remove',
-        confirm: 'true' as unknown as boolean,
-      },
-    });
-
-    assert.equal(result.isError, true);
-    assert.match(textOf(result), /must be the boolean true/);
-    assert.equal(
-      api.verbs.filter((verb) => verb !== 'GET').length,
-      0,
-      'A string confirmation must not send a write request',
-    );
-
-    await client.close();
-    await server.close();
-  });
-});
-
-describe('set_app_availability with confirmation', () => {
-  it('sends a POST body that matches the Apple schema', async () => {
-    const api = new FakeAppStoreApi();
-    withAvailability(api);
-    api.onDocumentWithIncluded(
-      '/v2/appAvailabilities/av1/territoryAvailabilities',
-      [territoryAvailabilityFor('USA', 'ta1'), territoryAvailabilityFor('ESP', 'ta2')],
-      [territoryFixture(), territoryFixture()],
-    );
-    api.on('/v2/appAvailabilities', { data: appAvailabilityFixture() });
-
-    const { client, server } = await connect(api, { availabilityWriteEnabled: true });
-    const result = await client.callTool({
-      name: 'set_app_availability',
-      arguments: {
-        appId: '1234567890',
-        action: 'remove',
-        territories: ['USA', 'ESP'],
-        confirm: true,
-      },
-    });
-
-    assert.notEqual(result.isError, true);
-
-    const post = api.requests.find((entry) => entry.method === 'POST');
-    assert.ok(post, 'The tool did not send a POST request');
-    assert.equal(post.url, `${BASE_URL}/v2/appAvailabilities`);
-
-    const body = JSON.parse(post.body ?? '{}') as {
-      data: {
-        type: string;
-        attributes: { availableInNewTerritories: boolean };
-        relationships: {
-          app: { data: { type: string; id: string } };
-          territoryAvailabilities: { data: { type: string; id: string }[] };
-        };
-      };
-      included: {
-        type: string;
-        id?: string;
-        attributes: { available: boolean };
-        relationships: { territory: { data: { type: string; id: string } } };
-      }[];
-    };
-
-    assert.equal(body.data.type, 'appAvailabilities');
-    assert.equal(typeof body.data.attributes.availableInNewTerritories, 'boolean');
-    assert.equal(body.data.relationships.app.data.type, 'apps');
-    assert.equal(body.data.relationships.app.data.id, '1234567890');
-
-    assert.equal(body.included.length, 2);
-    assert.deepEqual(
-      body.included.map((item) => item.relationships.territory.data.id).sort(),
-      ['ESP', 'USA'],
-    );
-    assert.deepEqual(
-      body.included.map((item) => item.attributes.available),
-      [false, false],
-      'Removing an app from sale must send available: false for every territory',
-    );
-
-    for (const item of body.included) {
-      assert.equal(item.type, 'territoryAvailabilities');
-      assert.equal(item.relationships.territory.data.type, 'territories');
-    }
-
-    assert.deepEqual(
-      body.data.relationships.territoryAvailabilities.data.map((item) => item.type),
-      ['territoryAvailabilities', 'territoryAvailabilities'],
-    );
-    assert.deepEqual(
-      body.data.relationships.territoryAvailabilities.data.map((item) => item.id).sort(),
-      ['ta1', 'ta2'],
-      'The body must link the existing territory availability resources',
-    );
-
-    await client.close();
-    await server.close();
-  });
-
-  it('sends available true when the app is restored', async () => {
-    const api = new FakeAppStoreApi();
-    withAvailability(api);
-    api.onDocumentWithIncluded(
-      '/v2/appAvailabilities/av1/territoryAvailabilities',
-      [territoryAvailabilityFor('USA', 'ta1', false)],
-      [territoryFixture()],
-    );
-    api.on('/v2/appAvailabilities', { data: appAvailabilityFixture() });
-
-    const { client, server } = await connect(api, { availabilityWriteEnabled: true });
-    await client.callTool({
-      name: 'set_app_availability',
-      arguments: {
-        appId: '1234567890',
-        action: 'restore',
-        territories: ['USA'],
-        confirm: true,
-      },
-    });
-
-    const post = api.requests.find((entry) => entry.method === 'POST');
-    assert.ok(post, 'The tool did not send a POST request');
-
-    const body = JSON.parse(post.body ?? '{}') as {
-      included: { attributes: { available: boolean } }[];
-    };
-    assert.deepEqual(
-      body.included.map((item) => item.attributes.available),
-      [true],
-      'Restoring an app to sale must send available: true',
-    );
-
-    await client.close();
-    await server.close();
-  });
-
-  it('reports the state of every territory before and after', async () => {
-    // The fixture answers the first read with the app on sale and the second
-    // read with the app off sale, so the answer must show both states.
-    let readCount = 0;
-
-    const api = new FakeAppStoreApi();
-    api.onDocument('/v1/apps/1234567890/appAvailabilityV2', [appAvailabilityFixture()]);
-    api.on('/v2/appAvailabilities', { data: appAvailabilityFixture() });
-    api.onUrl(
-      `${BASE_URL}/v2/appAvailabilities/av1/territoryAvailabilities?include=territory&limit=200`,
-      () => {
-        readCount += 1;
-        const available = readCount === 1;
-        return {
-          data: [territoryAvailabilityFor('USA', 'ta1', available)],
-          included: [territoryFixture()],
-          links: {},
-        };
-      },
-    );
-
-    const { client, server } = await connect(api, { availabilityWriteEnabled: true });
-    const result = await client.callTool({
-      name: 'set_app_availability',
-      arguments: {
-        appId: '1234567890',
-        action: 'remove',
-        territories: ['USA'],
-        confirm: true,
-      },
-    });
-
-    assert.notEqual(result.isError, true);
-    const text = textOf(result);
-    assert.match(text, /Before and after, per territory/);
-    assert.match(text, /USA: available → not available \(changed\)/);
-
-    await client.close();
-    await server.close();
-  });
-
-  it('changes every territory when no territory is given', async () => {
-    const api = new FakeAppStoreApi();
-    withAvailability(api);
-    api.onDocumentWithIncluded(
-      '/v2/appAvailabilities/av1/territoryAvailabilities',
-      [territoryAvailabilityFor('USA', 'ta1'), territoryAvailabilityFor('ESP', 'ta2')],
-      [territoryFixture(), territoryFixture()],
-    );
-    api.on('/v2/appAvailabilities', { data: appAvailabilityFixture() });
-
-    const { client, server } = await connect(api, { availabilityWriteEnabled: true });
-    await client.callTool({
-      name: 'set_app_availability',
-      arguments: { appId: '1234567890', action: 'remove', confirm: true },
-    });
-
-    const post = api.requests.find((entry) => entry.method === 'POST');
-    assert.ok(post, 'The tool did not send a POST request');
-
-    const body = JSON.parse(post.body ?? '{}') as {
-      included: { relationships: { territory: { data: { id: string } } } }[];
-    };
-    assert.deepEqual(
-      body.included.map((item) => item.relationships.territory.data.id).sort(),
-      ['ESP', 'USA'],
-      'Without a territory list every territory must change',
-    );
-
-    await client.close();
-    await server.close();
-  });
-
-  it('does not write when every selected territory already holds the state', async () => {
-    const api = new FakeAppStoreApi();
-    withAvailability(api);
-    api.onDocumentWithIncluded(
-      '/v2/appAvailabilities/av1/territoryAvailabilities',
-      [territoryAvailabilityFor('USA', 'ta1', false)],
-      [territoryFixture()],
-    );
-
-    const { client, server } = await connect(api);
-    const result = await client.callTool({
-      name: 'set_app_availability',
-      arguments: {
-        appId: '1234567890',
-        action: 'remove',
-        territories: ['USA'],
-        confirm: true,
-      },
-    });
-
-    assert.notEqual(result.isError, true);
-    assert.match(textOf(result), /No change needed/);
-    assert.equal(
-      api.verbs.filter((verb) => verb !== 'GET').length,
-      0,
-      'A call with nothing to change must not write',
-    );
-
-    await client.close();
-    await server.close();
-  });
-});
-
-describe('set_app_availability validation', () => {
-  it('rejects an unknown territory', async () => {
-    const api = new FakeAppStoreApi();
-    withAvailability(api);
-    api.onDocumentWithIncluded(
-      '/v2/appAvailabilities/av1/territoryAvailabilities',
-      [territoryAvailabilityFor('USA', 'ta1')],
-      [territoryFixture()],
-    );
-
-    const { client, server } = await connect(api);
-    const result = await client.callTool({
-      name: 'set_app_availability',
-      arguments: {
-        appId: '1234567890',
-        action: 'remove',
-        territories: ['XXX'],
-        confirm: true,
-      },
-    });
-
-    assert.equal(result.isError, true);
-    assert.match(textOf(result), /Unknown territory code\(s\): XXX/);
-    assert.equal(
-      api.verbs.filter((verb) => verb !== 'GET').length,
-      0,
-      'An unknown territory must not produce a write',
-    );
-
-    await client.close();
-    await server.close();
-  });
-
-  it('rejects an empty territory list', async () => {
-    const api = new FakeAppStoreApi();
-    withAvailability(api);
-    api.onDocumentWithIncluded(
-      '/v2/appAvailabilities/av1/territoryAvailabilities',
-      [territoryAvailabilityFor('USA', 'ta1')],
-      [territoryFixture()],
-    );
-
-    const { client, server } = await connect(api);
-    const result = await client.callTool({
-      name: 'set_app_availability',
-      arguments: {
-        appId: '1234567890',
-        action: 'remove',
-        territories: [],
-        confirm: true,
-      },
-    });
-
-    assert.equal(result.isError, true);
-    assert.match(textOf(result), /must not be empty/);
-    assert.equal(
-      api.verbs.filter((verb) => verb !== 'GET').length,
-      0,
-      'An empty territory list must not produce a write',
-    );
-
-    await client.close();
-    await server.close();
-  });
-
-  it('rejects a missing app id before any request', async () => {
-    const api = new FakeAppStoreApi();
-
-    const { client, server } = await connect(api);
-    const result = await client.callTool({
-      name: 'set_app_availability',
-      arguments: { action: 'remove', confirm: true },
-    });
-
-    assert.equal(result.isError, true);
-    assert.match(textOf(result), /Missing required argument "appId"/);
-    assert.equal(api.requests.length, 0);
-
-    await client.close();
-    await server.close();
-  });
-
-  it('rejects an unknown action', async () => {
-    const api = new FakeAppStoreApi();
-
-    const { client, server } = await connect(api);
-    const result = await client.callTool({
-      name: 'set_app_availability',
-      arguments: { appId: '1234567890', action: 'delete', confirm: true },
-    });
-
-    assert.equal(result.isError, true);
-    assert.match(textOf(result), /must be one of: remove, restore/);
-    assert.equal(api.requests.length, 0);
-
-    await client.close();
-    await server.close();
-  });
-
-  it('denies an app outside the configured scope', async () => {
-    const api = new FakeAppStoreApi();
-    api.on(`/v1/apps/${SCOPE.appId}`, { data: outOfScopeAppFixture() });
-
-    const { client, server } = await connect(api, { bundleId: SCOPE.bundleId });
-    const result = await client.callTool({
-      name: 'set_app_availability',
-      arguments: { appId: SCOPE.appId, action: 'remove', confirm: true },
-    });
-
-    assert.equal(result.isError, true);
-    assert.match(textOf(result), /Access denied/);
-    assert.equal(
-      api.verbs.filter((verb) => verb !== 'GET').length,
-      0,
-      'An app outside the scope must not produce a write',
-    );
-
-    await client.close();
-    await server.close();
-  });
-
-  it('allows an app inside the configured scope', async () => {
-    const api = new FakeAppStoreApi();
-    api.on(`/v1/apps/${SCOPE.appId}`, { data: scopedAppFixture() });
-    api.onDocument(`/v1/apps/${SCOPE.appId}/appAvailabilityV2`, [appAvailabilityFixture()]);
-    api.onDocumentWithIncluded(
-      '/v2/appAvailabilities/av1/territoryAvailabilities',
-      [territoryAvailabilityFor('USA', 'ta1')],
-      [territoryFixture()],
-    );
-    api.on('/v2/appAvailabilities', { data: appAvailabilityFixture() });
-
-    const { client, server } = await connect(api, {
-      bundleId: SCOPE.bundleId,
-      availabilityWriteEnabled: true,
-    });
-    const result = await client.callTool({
-      name: 'set_app_availability',
-      arguments: {
-        appId: SCOPE.appId,
-        action: 'remove',
-        territories: ['USA'],
-        confirm: true,
-      },
-    });
-
-    assert.notEqual(result.isError, true);
-    assert.equal(
-      api.verbs.filter((verb) => verb === 'POST').length,
-      1,
-      'The write must reach the API for an app inside the scope',
-    );
-
-    await client.close();
-    await server.close();
-  });
-
-  it('explains a 403 with the permission the key needs', async () => {
-    const api = new FakeAppStoreApi();
-    withAvailability(api);
-    api.onDocumentWithIncluded(
-      '/v2/appAvailabilities/av1/territoryAvailabilities',
-      [territoryAvailabilityFor('USA', 'ta1')],
-      [territoryFixture()],
-    );
-    api.onError('/v2/appAvailabilities', 403, {
-      errors: [
-        {
-          status: '403',
-          title: 'Forbidden',
-          detail: 'The key does not have the permission to edit availability',
+describe('set_app_availability never writes', () => {
+  it('sends zero write requests with confirm true and the experimental variable present', async () => {
+    // The acceptance criterion of this candidate. The experimental variable of
+    // the previous candidate is set in the environment of the process, the
+    // confirmation is express, and the tool still sends nothing but GET.
+    const previous = process.env[EXPERIMENTAL_ENV];
+    process.env[EXPERIMENTAL_ENV] = '1';
+    try {
+      const api = new FakeAppStoreApi();
+      withAvailability(api);
+      api.onDocumentWithIncluded(
+        '/v2/appAvailabilities/av1/territoryAvailabilities',
+        [territoryAvailabilityFor('USA', 'ta1'), territoryAvailabilityFor('ESP', 'ta2')],
+        [territoryFixture(), territoryFixture()],
+      );
+
+      const { client, server } = await connect(api);
+      const result = await client.callTool({
+        name: 'set_app_availability',
+        arguments: {
+          appId: '1234567890',
+          action: 'remove',
+          territories: ['USA'],
+          confirm: true,
         },
-      ],
-    });
+      });
 
-    const { client, server } = await connect(api, { availabilityWriteEnabled: true });
-    const result = await client.callTool({
-      name: 'set_app_availability',
-      arguments: {
-        appId: '1234567890',
-        action: 'remove',
-        territories: ['USA'],
-        confirm: true,
-      },
-    });
+      assert.notEqual(result.isError, true);
 
-    assert.equal(result.isError, true);
-    const text = textOf(result);
-    assert.match(text, /App Store Connect API error 403/);
-    assert.match(text, /Edit app pricing and availability/);
-    assert.match(text, /App Manager/);
+      // Zero write requests, with the experimental variable present.
+      assertNoWrite(api, 'confirm true with the experimental variable present');
+      assert.equal(
+        api.requests.filter((entry) => entry.method === 'POST').length,
+        0,
+        'The simulation must not send a POST request',
+      );
+      assert.equal(
+        api.requests.filter((entry) => entry.method === 'PATCH').length,
+        0,
+        'The simulation must not send a PATCH request',
+      );
+      assert.equal(
+        api.requests.filter((entry) => entry.method === 'DELETE').length,
+        0,
+        'The simulation must not send a DELETE request',
+      );
+      assert.equal(
+        api.requests.filter(
+          (entry) =>
+            entry.url.includes('/v2/appAvailabilities') &&
+            !entry.url.includes('/territoryAvailabilities'),
+        ).length,
+        0,
+        'The simulation must not reach the appAvailabilities write endpoint',
+      );
 
-    await client.close();
-    await server.close();
-  });
-});
-
-describe('set_app_availability with the write disabled by default', () => {
-  it('sends no POST even with confirm true', async () => {
-    // The Apple documentation does not describe how to take a published app
-    // out of sale through the API. The write therefore stays off, and the
-    // call answers with the simulation instead of changing anything.
-    const api = new FakeAppStoreApi();
-    withAvailability(api);
-    api.onDocumentWithIncluded(
-      '/v2/appAvailabilities/av1/territoryAvailabilities',
-      [territoryAvailabilityFor('USA', 'ta1'), territoryAvailabilityFor('ESP', 'ta2')],
-      [territoryFixture(), territoryFixture()],
-    );
-
-    const { client, server } = await connect(api);
-    const result = await client.callTool({
-      name: 'set_app_availability',
-      arguments: {
-        appId: '1234567890',
-        action: 'remove',
-        territories: ['USA'],
-        confirm: true,
-      },
-    });
-
-    assert.notEqual(result.isError, true);
-    const text = textOf(result);
-    assert.match(text, /WRITE DISABLED/);
-    assert.match(text, /APPSTORE_ENABLE_AVAILABILITY_WRITE=1/);
-    assert.match(text, /SIMULATION/);
-    assert.match(text, /USA: available → not available/);
-    assert.doesNotMatch(text, /ESP/, 'Only the selected territories belong in the plan');
-
-    assert.equal(
-      api.verbs.filter((verb) => verb !== 'GET').length,
-      0,
-      'A disabled write must not send any write request',
-    );
-    assert.equal(api.bodies.length, 0, 'A disabled write must not send a request body');
-
-    await client.close();
-    await server.close();
+      await client.close();
+      await server.close();
+    } finally {
+      if (previous === undefined) delete process.env[EXPERIMENTAL_ENV];
+      else process.env[EXPERIMENTAL_ENV] = previous;
+    }
   });
 
-  it('sends no POST without confirm either', async () => {
-    const api = new FakeAppStoreApi();
-    withAvailability(api);
-    api.onDocumentWithIncluded(
-      '/v2/appAvailabilities/av1/territoryAvailabilities',
-      [territoryAvailabilityFor('USA', 'ta1')],
-      [territoryFixture()],
-    );
-
-    const { client, server } = await connect(api);
-    const result = await client.callTool({
-      name: 'set_app_availability',
-      arguments: {
-        appId: '1234567890',
-        action: 'remove',
-        territories: ['USA'],
-      },
-    });
-
-    assert.notEqual(result.isError, true);
-    assert.equal(
-      api.verbs.filter((verb) => verb !== 'GET').length,
-      0,
-      'A call without confirm must not send a write request',
-    );
-
-    await client.close();
-    await server.close();
-  });
-
-  it('explains why the write is disabled', async () => {
-    const api = new FakeAppStoreApi();
-    withAvailability(api);
-    api.onDocumentWithIncluded(
-      '/v2/appAvailabilities/av1/territoryAvailabilities',
-      [territoryAvailabilityFor('USA', 'ta1')],
-      [territoryFixture()],
-    );
-
-    const { client, server } = await connect(api);
-    const result = await client.callTool({
-      name: 'set_app_availability',
-      arguments: {
-        appId: '1234567890',
-        action: 'remove',
-        territories: ['USA'],
-        confirm: true,
-      },
-    });
-
-    const text = textOf(result);
-    assert.match(text, /disabled by default/);
-    assert.match(text, /not verified against the contract of Apple/);
-    assert.match(text, /experimental/);
-
-    await client.close();
-    await server.close();
-  });
-
-  it('shows the plan for every territory when no territory is given', async () => {
-    const api = new FakeAppStoreApi();
-    withAvailability(api);
-    api.onDocumentWithIncluded(
-      '/v2/appAvailabilities/av1/territoryAvailabilities',
-      [territoryAvailabilityFor('USA', 'ta1'), territoryAvailabilityFor('ESP', 'ta2')],
-      [territoryFixture(), territoryFixture()],
-    );
-
-    const { client, server } = await connect(api);
-    const result = await client.callTool({
-      name: 'set_app_availability',
-      arguments: { appId: '1234567890', action: 'remove', confirm: true },
-    });
-
-    const text = textOf(result);
-    assert.match(text, /Territories selected: 2/);
-    assert.match(text, /ESP: available → not available/);
-    assert.match(text, /USA: available → not available/);
-    assert.equal(api.verbs.filter((verb) => verb !== 'GET').length, 0);
-
-    await client.close();
-    await server.close();
-  });
-});
-
-describe('set_app_availability with the write enabled', () => {
-  it('takes the app out of sale in every territory', async () => {
-    const api = new FakeAppStoreApi();
-    withAvailability(api);
-    api.onDocumentWithIncluded(
-      '/v2/appAvailabilities/av1/territoryAvailabilities',
-      [territoryAvailabilityFor('USA', 'ta1'), territoryAvailabilityFor('ESP', 'ta2')],
-      [territoryFixture(), territoryFixture()],
-    );
-    api.on('/v2/appAvailabilities', { data: appAvailabilityFixture() });
-
-    const { client, server } = await connect(api, { availabilityWriteEnabled: true });
-    const result = await client.callTool({
-      name: 'set_app_availability',
-      arguments: { appId: '1234567890', action: 'remove', confirm: true },
-    });
-
-    assert.notEqual(result.isError, true);
-
-    const post = api.requests.find((entry) => entry.method === 'POST');
-    assert.ok(post, 'The tool did not send a POST request');
-
-    const body = JSON.parse(post.body ?? '{}') as {
-      included: { relationships: { territory: { data: { id: string } } } }[];
-    };
-    assert.deepEqual(
-      body.included.map((item) => item.relationships.territory.data.id).sort(),
-      ['ESP', 'USA'],
-    );
-
-    await client.close();
-    await server.close();
-  });
-
-  it('takes the app out of sale only in the selected territories', async () => {
+  it('sends zero write requests for every action and every territory selection', async () => {
     const api = new FakeAppStoreApi();
     withAvailability(api);
     api.onDocumentWithIncluded(
@@ -906,179 +323,67 @@ describe('set_app_availability with the write enabled', () => {
       ],
       [territoryFixture(), territoryFixture(), territoryFixture()],
     );
-    api.on('/v2/appAvailabilities', { data: appAvailabilityFixture() });
 
-    const { client, server } = await connect(api, { availabilityWriteEnabled: true });
-    await client.callTool({
-      name: 'set_app_availability',
-      arguments: {
-        appId: '1234567890',
-        action: 'remove',
-        territories: ['ESP'],
-        confirm: true,
-      },
-    });
+    const { client, server } = await connect(api);
 
-    const post = api.requests.find((entry) => entry.method === 'POST');
-    assert.ok(post, 'The tool did not send a POST request');
+    const calls = [
+      { appId: '1234567890', action: 'remove', confirm: true },
+      { appId: '1234567890', action: 'restore', confirm: true },
+      { appId: '1234567890', action: 'remove', territories: ['USA', 'ESP'], confirm: true },
+      { appId: '1234567890', action: 'restore', territories: ['MEX'], confirm: false },
+      { appId: '1234567890', action: 'remove' },
+    ];
 
-    const body = JSON.parse(post.body ?? '{}') as {
-      data: {
-        relationships: {
-          territoryAvailabilities: { data: { id: string }[] };
-        };
-      };
-      included: {
-        id?: string;
-        attributes: { available: boolean };
-        relationships: { territory: { data: { id: string } } };
-      }[];
-    };
+    for (const args of calls) {
+      await client.callTool({ name: 'set_app_availability', arguments: args });
+    }
 
-    assert.equal(body.included.length, 1, 'Only the selected territory must be sent');
-    assert.equal(body.included[0].relationships.territory.data.id, 'ESP');
-    assert.equal(body.included[0].attributes.available, false);
-    assert.deepEqual(
-      body.data.relationships.territoryAvailabilities.data.map((item) => item.id),
-      ['ta2'],
-      'The body must link only the territory availability of the selection',
-    );
+    assertNoWrite(api, 'every combination of action, territories and confirm');
 
     await client.close();
     await server.close();
   });
 
-  it('puts the app back on sale in the selected territories', async () => {
+  it('sends zero write requests when the app is inside the configured scope', async () => {
     const api = new FakeAppStoreApi();
-    withAvailability(api);
-    api.onDocumentWithIncluded(
-      '/v2/appAvailabilities/av1/territoryAvailabilities',
-      [territoryAvailabilityFor('USA', 'ta1', false)],
-      [territoryFixture()],
-    );
-    api.on('/v2/appAvailabilities', { data: appAvailabilityFixture() });
-
-    const { client, server } = await connect(api, { availabilityWriteEnabled: true });
-    const result = await client.callTool({
-      name: 'set_app_availability',
-      arguments: {
-        appId: '1234567890',
-        action: 'restore',
-        territories: ['USA'],
-        confirm: true,
-      },
-    });
-
-    assert.notEqual(result.isError, true);
-
-    const post = api.requests.find((entry) => entry.method === 'POST');
-    assert.ok(post, 'The tool did not send a POST request');
-
-    const body = JSON.parse(post.body ?? '{}') as {
-      included: { attributes: { available: boolean } }[];
-    };
-    assert.deepEqual(
-      body.included.map((item) => item.attributes.available),
-      [true],
-      'Restoring the app must send available: true',
-    );
-
-    await client.close();
-    await server.close();
-  });
-
-  it('keeps availableInNewTerritories in the body', async () => {
-    const api = new FakeAppStoreApi();
-    api.onDocument('/v1/apps/1234567890/appAvailabilityV2', [
-      appAvailabilityFixture({ attributes: { availableInNewTerritories: true } }),
-    ]);
-    api.onDocumentWithIncluded(
-      '/v2/appAvailabilities/av1/territoryAvailabilities',
-      [territoryAvailabilityFor('USA', 'ta1')],
-      [territoryFixture()],
-    );
-    api.on('/v2/appAvailabilities', { data: appAvailabilityFixture() });
-
-    const { client, server } = await connect(api, { availabilityWriteEnabled: true });
-    await client.callTool({
-      name: 'set_app_availability',
-      arguments: {
-        appId: '1234567890',
-        action: 'remove',
-        territories: ['USA'],
-        confirm: true,
-      },
-    });
-
-    const post = api.requests.find((entry) => entry.method === 'POST');
-    assert.ok(post, 'The tool did not send a POST request');
-
-    const body = JSON.parse(post.body ?? '{}') as {
-      data: { attributes: { availableInNewTerritories: boolean } };
-    };
-    assert.equal(
-      body.data.attributes.availableInNewTerritories,
-      true,
-      'The body must carry the current value of availableInNewTerritories',
-    );
-
-    await client.close();
-    await server.close();
-  });
-
-  it('requires confirm true before it writes', async () => {
-    const api = new FakeAppStoreApi();
-    withAvailability(api);
+    api.on(`/v1/apps/${SCOPE.appId}`, { data: scopedAppFixture() });
+    api.onDocument(`/v1/apps/${SCOPE.appId}/appAvailabilityV2`, [appAvailabilityFixture()]);
     api.onDocumentWithIncluded(
       '/v2/appAvailabilities/av1/territoryAvailabilities',
       [territoryAvailabilityFor('USA', 'ta1')],
       [territoryFixture()],
     );
 
-    const { client, server } = await connect(api, { availabilityWriteEnabled: true });
+    const { client, server } = await connect(api, { bundleId: SCOPE.bundleId });
     const result = await client.callTool({
       name: 'set_app_availability',
       arguments: {
-        appId: '1234567890',
+        appId: SCOPE.appId,
         action: 'remove',
         territories: ['USA'],
+        confirm: true,
       },
     });
 
     assert.notEqual(result.isError, true);
-    assert.match(textOf(result), /DRY RUN/);
-    assert.equal(
-      api.verbs.filter((verb) => verb !== 'GET').length,
-      0,
-      'The write must wait for confirm: true',
-    );
+    assertNoWrite(api, 'an app inside the configured scope');
 
     await client.close();
     await server.close();
   });
+});
 
-  it('reports the state of every territory before and after', async () => {
-    // The fixture answers the first read with the app on sale and the second
-    // read with the app off sale, so the answer must show both states.
-    let readCount = 0;
-
+describe('set_app_availability answers in Spanish', () => {
+  it('states that nothing was written and shows the simulation', async () => {
     const api = new FakeAppStoreApi();
-    api.onDocument('/v1/apps/1234567890/appAvailabilityV2', [appAvailabilityFixture()]);
-    api.on('/v2/appAvailabilities', { data: appAvailabilityFixture() });
-    api.onUrl(
-      `${BASE_URL}/v2/appAvailabilities/av1/territoryAvailabilities?include=territory&limit=200`,
-      () => {
-        readCount += 1;
-        const available = readCount === 1;
-        return {
-          data: [territoryAvailabilityFor('USA', 'ta1', available)],
-          included: [territoryFixture()],
-          links: {},
-        };
-      },
+    withAvailability(api);
+    api.onDocumentWithIncluded(
+      '/v2/appAvailabilities/av1/territoryAvailabilities',
+      [territoryAvailabilityFor('USA', 'ta1'), territoryAvailabilityFor('ESP', 'ta2')],
+      [territoryFixture(), territoryFixture()],
     );
 
-    const { client, server } = await connect(api, { availabilityWriteEnabled: true });
+    const { client, server } = await connect(api);
     const result = await client.callTool({
       name: 'set_app_availability',
       arguments: {
@@ -1091,8 +396,207 @@ describe('set_app_availability with the write enabled', () => {
 
     assert.notEqual(result.isError, true);
     const text = textOf(result);
-    assert.match(text, /Before and after, per territory/);
-    assert.match(text, /USA: available → not available \(changed\)/);
+
+    assert.match(text, /SIMULACIÓN/);
+    assert.match(text, /no se escribió nada/i);
+    assert.match(text, /USA: disponible → no disponible/);
+    assert.match(text, /PENDIENTE/);
+    assert.doesNotMatch(text, /ESP/, 'Only the selected territories belong in the plan');
+
+    await client.close();
+    await server.close();
+  });
+
+  it('names the parameters the simulation accepts', async () => {
+    const api = new FakeAppStoreApi();
+    withAvailability(api);
+    api.onDocumentWithIncluded(
+      '/v2/appAvailabilities/av1/territoryAvailabilities',
+      [territoryAvailabilityFor('USA', 'ta1')],
+      [territoryFixture()],
+    );
+
+    const { client, server } = await connect(api);
+    const result = await client.callTool({
+      name: 'set_app_availability',
+      arguments: { appId: '1234567890', action: 'remove', territories: ['USA'] },
+    });
+
+    const text = textOf(result);
+    assert.match(text, /Acción simulada: remove/);
+    assert.match(text, /Territorios seleccionados: 1/);
+    assert.match(text, /Territorios que cambiarían: 1/);
+    assert.match(text, /Confirmación recibida: no/);
+
+    await client.close();
+    await server.close();
+  });
+
+  it('answers the validation errors in Spanish', async () => {
+    const api = new FakeAppStoreApi();
+    withAvailability(api);
+    api.onDocumentWithIncluded(
+      '/v2/appAvailabilities/av1/territoryAvailabilities',
+      [territoryAvailabilityFor('USA', 'ta1')],
+      [territoryFixture()],
+    );
+
+    const { client, server } = await connect(api);
+
+    const unknown = await client.callTool({
+      name: 'set_app_availability',
+      arguments: {
+        appId: '1234567890',
+        action: 'remove',
+        territories: ['XXX'],
+        confirm: true,
+      },
+    });
+    assert.equal(unknown.isError, true);
+    assert.match(textOf(unknown), /Código\(s\) de territorio desconocido\(s\): XXX/);
+
+    const empty = await client.callTool({
+      name: 'set_app_availability',
+      arguments: { appId: '1234567890', action: 'remove', territories: [], confirm: true },
+    });
+    assert.equal(empty.isError, true);
+    assert.match(textOf(empty), /no puede estar vacío/);
+
+    const badAction = await client.callTool({
+      name: 'set_app_availability',
+      arguments: { appId: '1234567890', action: 'delete', confirm: true },
+    });
+    assert.equal(badAction.isError, true);
+    assert.match(textOf(badAction), /debe ser uno de: remove, restore/);
+
+    const badConfirm = await client.callTool({
+      name: 'set_app_availability',
+      arguments: {
+        appId: '1234567890',
+        action: 'remove',
+        confirm: 'true' as unknown as boolean,
+      },
+    });
+    assert.equal(badConfirm.isError, true);
+    assert.match(textOf(badConfirm), /debe ser el booleano true/);
+
+    assertNoWrite(api, 'every rejected call');
+
+    await client.close();
+    await server.close();
+  });
+});
+
+describe('set_app_availability simulation details', () => {
+  it('simulates the removal of the app in the selected territories', async () => {
+    const api = new FakeAppStoreApi();
+    withAvailability(api);
+    api.onDocumentWithIncluded(
+      '/v2/appAvailabilities/av1/territoryAvailabilities',
+      [
+        territoryAvailabilityFor('USA', 'ta1'),
+        territoryAvailabilityFor('ESP', 'ta2'),
+        territoryAvailabilityFor('MEX', 'ta3'),
+      ],
+      [territoryFixture(), territoryFixture(), territoryFixture()],
+    );
+
+    const { client, server } = await connect(api);
+    const result = await client.callTool({
+      name: 'set_app_availability',
+      arguments: {
+        appId: '1234567890',
+        action: 'remove',
+        territories: ['ESP'],
+        confirm: true,
+      },
+    });
+
+    const text = textOf(result);
+    assert.match(text, /ESP: disponible → no disponible/);
+    assert.doesNotMatch(text, /USA/);
+    assert.doesNotMatch(text, /MEX/);
+
+    await client.close();
+    await server.close();
+  });
+
+  it('simulates the restoration of the app in the selected territories', async () => {
+    const api = new FakeAppStoreApi();
+    withAvailability(api);
+    api.onDocumentWithIncluded(
+      '/v2/appAvailabilities/av1/territoryAvailabilities',
+      [territoryAvailabilityFor('USA', 'ta1', false)],
+      [territoryFixture()],
+    );
+
+    const { client, server } = await connect(api);
+    const result = await client.callTool({
+      name: 'set_app_availability',
+      arguments: {
+        appId: '1234567890',
+        action: 'restore',
+        territories: ['USA'],
+        confirm: true,
+      },
+    });
+
+    const text = textOf(result);
+    assert.match(text, /USA: no disponible → disponible/);
+    assert.match(text, /reactivar la venta/);
+
+    await client.close();
+    await server.close();
+  });
+
+  it('simulates every territory when no territory is given', async () => {
+    const api = new FakeAppStoreApi();
+    withAvailability(api);
+    api.onDocumentWithIncluded(
+      '/v2/appAvailabilities/av1/territoryAvailabilities',
+      [territoryAvailabilityFor('USA', 'ta1'), territoryAvailabilityFor('ESP', 'ta2')],
+      [territoryFixture(), territoryFixture()],
+    );
+
+    const { client, server } = await connect(api);
+    const result = await client.callTool({
+      name: 'set_app_availability',
+      arguments: { appId: '1234567890', action: 'remove', confirm: true },
+    });
+
+    const text = textOf(result);
+    assert.match(text, /Territorios seleccionados: 2/);
+    assert.match(text, /ESP: disponible → no disponible/);
+    assert.match(text, /USA: disponible → no disponible/);
+    assertNoWrite(api, 'a simulation over every territory');
+
+    await client.close();
+    await server.close();
+  });
+
+  it('reports that no territory changes when they already hold the state', async () => {
+    const api = new FakeAppStoreApi();
+    withAvailability(api);
+    api.onDocumentWithIncluded(
+      '/v2/appAvailabilities/av1/territoryAvailabilities',
+      [territoryAvailabilityFor('USA', 'ta1', false)],
+      [territoryFixture()],
+    );
+
+    const { client, server } = await connect(api);
+    const result = await client.callTool({
+      name: 'set_app_availability',
+      arguments: {
+        appId: '1234567890',
+        action: 'remove',
+        territories: ['USA'],
+        confirm: true,
+      },
+    });
+
+    assert.notEqual(result.isError, true);
+    assert.match(textOf(result), /Ningún territorio cambiaría/);
+    assertNoWrite(api, 'a simulation with nothing to change');
 
     await client.close();
     await server.close();
@@ -1100,7 +604,7 @@ describe('set_app_availability with the write enabled', () => {
 });
 
 describe('set_app_availability guards', () => {
-  it('refuses to write when the app has more than one availability record', async () => {
+  it('refuses to simulate when the app has more than one availability record', async () => {
     // The scope of the change would be ambiguous: the old code took the first
     // record and left the other one untouched.
     const api = new FakeAppStoreApi();
@@ -1114,7 +618,7 @@ describe('set_app_availability guards', () => {
       [territoryFixture()],
     );
 
-    const { client, server } = await connect(api, { availabilityWriteEnabled: true });
+    const { client, server } = await connect(api);
     const result = await client.callTool({
       name: 'set_app_availability',
       arguments: {
@@ -1127,23 +631,19 @@ describe('set_app_availability guards', () => {
 
     assert.equal(result.isError, true);
     const text = textOf(result);
-    assert.match(text, /has 2 availability records/);
-    assert.match(text, /ambiguous/);
-    assert.equal(
-      api.verbs.filter((verb) => verb !== 'GET').length,
-      0,
-      'More than one availability record must not produce a write',
-    );
+    assert.match(text, /tiene 2 registros de disponibilidad/);
+    assert.match(text, /ambiguo/);
+    assertNoWrite(api, 'an app with more than one availability record');
 
     await client.close();
     await server.close();
   });
 
-  it('refuses to write when the territory list was truncated', async () => {
+  it('refuses to simulate when the territory list was truncated', async () => {
     // The territory list is paged. The client follows `links.next` until its
     // page budget is exhausted. When the budget runs out with a page still
     // pending, the list is partial, and a partial list cannot say which
-    // territories exist. The write is refused.
+    // territories exist.
     let page = 0;
     const api = new FakeAppStoreApi();
     withAvailability(api);
@@ -1166,7 +666,7 @@ describe('set_app_availability guards', () => {
       },
     );
 
-    const { client, server } = await connect(api, { availabilityWriteEnabled: true });
+    const { client, server } = await connect(api);
     const result = await client.callTool({
       name: 'set_app_availability',
       arguments: {
@@ -1178,18 +678,14 @@ describe('set_app_availability guards', () => {
     });
 
     assert.equal(result.isError, true);
-    assert.match(textOf(result), /incomplete/);
-    assert.equal(
-      api.verbs.filter((verb) => verb !== 'GET').length,
-      0,
-      'An incomplete territory list must not produce a write',
-    );
+    assert.match(textOf(result), /incompleta/);
+    assertNoWrite(api, 'an incomplete territory list');
 
     await client.close();
     await server.close();
   });
 
-  it('refuses to write when the included territories of the record are truncated', async () => {
+  it('refuses to simulate when the included territories of the record are truncated', async () => {
     // The `include=territoryAvailabilities` of the v1 endpoint has its own
     // `links.next`, because the limit of 50 applies to the included side.
     // A page left unread there also makes the read incomplete.
@@ -1216,7 +712,7 @@ describe('set_app_availability guards', () => {
       { data: [territoryAvailabilityFor('USA', 'ta1')], included: [territoryFixture()], links: {} },
     );
 
-    const { client, server } = await connect(api, { availabilityWriteEnabled: true });
+    const { client, server } = await connect(api);
     const result = await client.callTool({
       name: 'set_app_availability',
       arguments: {
@@ -1228,25 +724,18 @@ describe('set_app_availability guards', () => {
     });
 
     assert.equal(result.isError, true);
-    assert.match(textOf(result), /incomplete/);
-    assert.equal(
-      api.verbs.filter((verb) => verb !== 'GET').length,
-      0,
-      'A truncated included set must not produce a write',
-    );
+    assert.match(textOf(result), /incompleta/);
+    assertNoWrite(api, 'a truncated included set');
 
     await client.close();
     await server.close();
   });
 
-  it('refuses to write when the app is outside the scope', async () => {
+  it('refuses to simulate when the app is outside the scope', async () => {
     const api = new FakeAppStoreApi();
     api.on(`/v1/apps/${SCOPE.appId}`, { data: outOfScopeAppFixture() });
 
-    const { client, server } = await connect(api, {
-      bundleId: SCOPE.bundleId,
-      availabilityWriteEnabled: true,
-    });
+    const { client, server } = await connect(api, { bundleId: SCOPE.bundleId });
     const result = await client.callTool({
       name: 'set_app_availability',
       arguments: { appId: SCOPE.appId, action: 'remove', confirm: true },
@@ -1254,11 +743,24 @@ describe('set_app_availability guards', () => {
 
     assert.equal(result.isError, true);
     assert.match(textOf(result), /Access denied/);
-    assert.equal(
-      api.verbs.filter((verb) => verb !== 'GET').length,
-      0,
-      'An app outside the scope must not produce a write',
-    );
+    assertNoWrite(api, 'an app outside the scope');
+
+    await client.close();
+    await server.close();
+  });
+
+  it('rejects a missing app id before any request', async () => {
+    const api = new FakeAppStoreApi();
+
+    const { client, server } = await connect(api);
+    const result = await client.callTool({
+      name: 'set_app_availability',
+      arguments: { action: 'remove', confirm: true },
+    });
+
+    assert.equal(result.isError, true);
+    assert.match(textOf(result), /Missing required argument "appId"/);
+    assert.equal(api.requests.length, 0);
 
     await client.close();
     await server.close();

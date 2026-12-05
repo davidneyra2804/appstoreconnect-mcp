@@ -15,7 +15,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
-import { WRITE_TOOLS } from '../src/tools.js';
+import { isWriteToolName } from '../src/tools.js';
 import { makeTestKeyPair } from './fixtures.js';
 
 // `import.meta.dirname` needs Node 20.11, and the CI matrix runs Node 18.
@@ -192,12 +192,11 @@ describe('stdio transport', () => {
       'set_app_availability',
     ]);
 
-    // The inventory holds exactly one write tool, and it is declared.
+    // The inventory holds no write tool at all.
     for (const name of names) {
-      if (WRITE_TOOLS.has(name)) continue;
       assert.ok(
-        !/^(create|update|delete|remove|add|set|submit|upload|cancel|revoke)/.test(name),
-        `The stdio inventory exposes an undeclared write tool: ${name}`,
+        !isWriteToolName(name),
+        `The stdio inventory exposes a write tool: ${name}`,
       );
     }
   });

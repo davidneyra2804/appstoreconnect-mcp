@@ -510,7 +510,7 @@ describe('the five new tools are read-only and scoped', () => {
       });
 
       assert.equal(result.isError, true);
-      assert.match(textOf(result), /App Store Connect API error 403/);
+      assert.match(textOf(result), /Error de la API de App Store Connect 403/);
 
       await client.close();
       await server.close();
