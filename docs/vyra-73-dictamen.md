@@ -16,7 +16,8 @@ documentada.
 | --- | --- |
 | Rama del PR | `feature/vyra-67-availability` |
 | SHA base (`origin/main`) | `0baaaf9f38342d9aa03f8f7f00aaaaaae5884369` (v0.3.1) |
-| SHA revisado | `0163e7ff57240b1859e554e6556ca9cbc8f4a622` |
+| SHA revisado (código) | `2e4cb5ef5310d2a9fd7c27fccfc1b8118232f2c2` |
+| Rama del PR en el remoto | `feature/vyra-67-availability` → `git rev-parse origin/feature/vyra-67-availability` (la cabeza avanza con cada commit de documentación) |
 | SHA del candidato anterior | `d551521da5f18e3ede7a44298a5804ef1ab89d1c` |
 | Rama experimental | `experimental/vyra-67-write-path` @ `d551521da5f18e3ede7a44298a5804ef1ab89d1c` |
 | Estado del PR | OPEN, MERGEABLE, base `main` |
@@ -42,7 +43,7 @@ Eliminado del candidato:
 | `APPSTORE_ENABLE_AVAILABILITY_WRITE` como interruptor | ya no se lee |
 | `WRITE_TOOLS = {'set_app_availability'}` | `WRITE_TOOLS` vacío |
 
-Auditoría estática sobre el SHA `0163e7f` (clon limpio):
+Auditoría estática sobre un clon limpio de la rama del PR:
 
 - `grep -rn "method: *'POST'|'PATCH'|'PUT'|'DELETE'" src/` → **ningún resultado**
 - Los dos únicos puntos de salida HTTP (`src/appstore-client.ts:325` y `:386`) usan
