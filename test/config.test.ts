@@ -104,6 +104,32 @@ describe('configuration', () => {
   });
 });
 
+describe('the availability write flag', () => {
+  const base = {
+    APPLE_KEY_ID: 'K',
+    APPLE_ISSUER_ID: 'I',
+    APPLE_PRIVATE_KEY: 'key',
+  } as NodeJS.ProcessEnv;
+
+  it('exposes no configuration that could enable a write', () => {
+    // The experimental variable of the previous candidate is ignored. The
+    // configuration object has no field for it, so no value of the variable
+    // can turn a write on.
+    for (const value of ['1', 'true', 'TRUE', 'yes', 'Yes', '0', 'false', '']) {
+      const config = loadConfig({
+        ...base,
+        APPSTORE_ENABLE_AVAILABILITY_WRITE: value,
+      });
+
+      assert.equal(
+        (config as unknown as Record<string, unknown>).availabilityWriteEnabled,
+        undefined,
+        `The value ${value} must not enable a write`,
+      );
+    }
+  });
+});
+
 describe('redaction', () => {
   it('never prints a secret value', () => {
     const secret = 'super-secret-private-key-material';

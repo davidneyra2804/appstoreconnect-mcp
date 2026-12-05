@@ -50,7 +50,7 @@ async function main(): Promise<void> {
     throw error;
   }
 
-  logger.info('Starting read-only App Store Connect MCP server', {
+  logger.info('Starting App Store Connect MCP server', {
     keyId: config.keyId,
     issuerId: config.issuerId,
     bundleScoped: Boolean(config.bundleId),

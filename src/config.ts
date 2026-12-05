@@ -1,5 +1,5 @@
 /**
- * Runtime configuration for the read-only App Store Connect MCP server.
+ * Runtime configuration for the App Store Connect MCP server.
  *
  * Every value comes from the environment. No credential is ever read from a
  * file that could be committed, and no default points at a real account.
@@ -94,8 +94,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppStoreConfig
 
   if (missing.length > 0) {
     throw new ConfigError(
-      `Missing required environment variable(s): ${missing.join(', ')}. ` +
-        'The server runs read-only and still requires a key to call the App Store Connect API.',
+      `Falta(n) la(s) variable(s) de entorno obligatoria(s): ${missing.join(', ')}. ` +
+        'El servidor necesita una clave para llamar a la API de App Store Connect.',
     );
   }
 

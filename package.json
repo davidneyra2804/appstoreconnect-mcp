@@ -1,7 +1,7 @@
 {
   "name": "@davidneyra2804/appstoreconnect-mcp",
   "version": "0.3.1",
-  "description": "Read-only MCP stdio server for the Apple App Store Connect API, with 12 read-only tools for apps, TestFlight, reviews, sales, pricing and analytics",
+  "description": "MCP stdio server for the Apple App Store Connect API, with 12 read tools for apps, TestFlight, reviews, sales, pricing and analytics, and one simulation tool for app availability that writes nothing",
   "main": "dist/server.js",
   "type": "module",
   "mcpName": "io.github.davidneyra2804/appstoreconnect-mcp",
@@ -17,7 +17,8 @@
     "model-context-protocol",
     "apple",
     "app-store-connect",
-    "read-only"
+    "read-only",
+    "app-availability"
   ],
   "scripts": {
     "build": "tsc",

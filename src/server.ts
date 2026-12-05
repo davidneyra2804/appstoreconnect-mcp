@@ -1,10 +1,14 @@
 /**
  * MCP server factory.
  *
- * Registers the read-only tool inventory and dispatches tool calls to the
- * App Store Connect client. Every tool in the registry comes from `TOOLS`
- * in `tools.ts`; the runtime inventory test proves that the registered set is
- * exactly that list and that no write tool is present.
+ * Registers the tool inventory and dispatches tool calls to the App Store
+ * Connect client. Every tool in the registry comes from `TOOLS` in
+ * `tools.ts`; the runtime inventory test proves that the registered set is
+ * exactly that list and that no tool writes to the App Store Connect API.
+ *
+ * The server has no write path. `set_app_availability` only simulates the
+ * change of the availability of an app, because the Apple documentation does
+ * not describe how to take a published app out of sale through the API.
  */
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -24,6 +28,7 @@ import { Logger } from './logger.js';
 import { checkAppScope, requiresAppScope, validateToolArguments } from './scope.js';
 import { formatProceeds } from './sales-report.js';
 import {
+  AVAILABILITY_ACTIONS,
   DEFAULT_REVIEW_LIMIT,
   MAX_REVIEW_LIMIT,
   TOOLS,
@@ -63,7 +68,7 @@ export interface ServerOptions extends ClientOptions {
 }
 
 /**
- * Build the MCP server with the read-only tool inventory.
+ * Build the MCP server with the tool inventory.
  */
 export function createMcpServer(
   config: AppStoreConfig,
@@ -84,6 +89,7 @@ export function createMcpServer(
         name: tool.name,
         description: tool.description,
         inputSchema: tool.inputSchema,
+        ...(tool.annotations ? { annotations: tool.annotations } : {}),
       })),
     };
   });
@@ -125,7 +131,10 @@ export function createMcpServer(
           content: [
             {
               type: 'text',
-              text: `App Store Connect API error ${error.status}: ${error.detail}`,
+              text:
+                error.status === 403
+                  ? formatForbiddenError(name, error.detail)
+                  : `App Store Connect API error ${error.status}: ${error.detail}`,
             },
           ],
           isError: true,
@@ -155,6 +164,11 @@ export function createMcpServer(
  * argument never produces a network call.
  */
 function validateToolRangeArguments(toolName: string, args: Record<string, unknown>): void {
+  if (toolName === 'set_app_availability') {
+    validateAvailabilityArguments(args);
+    return;
+  }
+
   if (toolName === 'list_customer_reviews') {
     const limit = args.limit;
     if (limit === undefined || limit === null) return;
@@ -203,6 +217,60 @@ function validateToolRangeArguments(toolName: string, args: Record<string, unkno
 /** Format a date as `YYYY-MM-DD` in UTC. */
 function formatDate(date: Date): string {
   return date.toISOString().slice(0, 10);
+}
+
+/**
+ * Validate the arguments of `set_app_availability`.
+ *
+ * The action must be one of the two the tool supports, and `confirm` must be
+ * the boolean `true` when it is present. A string "true" is rejected, because
+ * a caller that sends the wrong type must not be read as a confirmation.
+ */
+function validateAvailabilityArguments(args: Record<string, unknown>): void {
+  const action = args.action;
+
+  if (typeof action !== 'string' || !AVAILABILITY_ACTIONS.includes(action as 'remove')) {
+    throw new ToolInputError(
+      `El argumento "action" de la herramienta "set_app_availability" debe ser uno de: ` +
+        `${AVAILABILITY_ACTIONS.join(', ')}.`,
+    );
+  }
+
+  const confirm = args.confirm;
+  if (confirm !== undefined && confirm !== null && typeof confirm !== 'boolean') {
+    throw new ToolInputError(
+      'El argumento "confirm" de la herramienta "set_app_availability" debe ser el booleano true ' +
+        'para confirmar. Sin él, la llamada es una simulación.',
+    );
+  }
+
+  const territories = args.territories;
+  if (territories !== undefined && territories !== null && !Array.isArray(territories)) {
+    throw new ToolInputError(
+      'El argumento "territories" de la herramienta "set_app_availability" debe ser un arreglo ' +
+        'de códigos de territorio.',
+    );
+  }
+}
+
+/**
+ * Explain a 403 from App Store Connect.
+ *
+ * A 403 means the API key does not hold the role that the operation needs.
+ * The message names the permission, so the operator knows which role to
+ * assign without reading the source.
+ */
+function formatForbiddenError(toolName: string, detail: string): string {
+  const permission =
+    toolName === 'set_app_availability'
+      ? 'La clave de la API de App Store Connect no tiene el permiso "Editar precios y ' +
+        'disponibilidad de la app", que tienen los roles Account Holder (titular de la cuenta), ' +
+        'Admin (administrador) y App Manager (gestor de apps). Revisa el rol de la clave en ' +
+        'Users and Access > Integrations > App Store Connect API.'
+      : 'La clave de la API de App Store Connect no tiene permiso para esta operación. Revisa el ' +
+        'rol de la clave en Users and Access > Integrations > App Store Connect API.';
+
+  return `Error de la API de App Store Connect 403: ${detail || 'Prohibido'}\n${permission}`;
 }
 
 /**
@@ -453,12 +521,12 @@ async function dispatch(
 
     case 'get_app_availability': {
       const appId = String(args.appId);
-      const availabilities = await client.getAppAvailability(appId);
-      if (availabilities.length === 0) {
+      const read = await client.listAppAvailabilities(appId);
+      if (read.records.length === 0) {
         return `No availability found for app ${appId}.`;
       }
 
-      const blocks = availabilities.map((availability) => {
+      const blocks = read.records.map((availability) => {
         const lines = [
           `Availability id: ${availability.id}`,
           `Available in new territories: ${availability.availableInNewTerritories ? 'yes' : 'no'}`,
@@ -489,7 +557,13 @@ async function dispatch(
         return lines.join('\n');
       });
 
-      return `Availability for app ${appId}:\n\n${blocks.join('\n\n')}`;
+      const incomplete = read.complete
+        ? ''
+        : '\n\nAdvertencia: la lista de territorios está incompleta. App Store Connect todavía tenía ' +
+          'más páginas cuando se agotó el presupuesto de páginas, así que faltan algunos ' +
+          'territorios en esta respuesta.';
+
+      return `Availability for app ${appId}:\n\n${blocks.join('\n\n')}${incomplete}`;
     }
 
     case 'get_in_app_purchases': {
@@ -544,7 +618,207 @@ async function dispatch(
       return `${requests.length} analytics report request(s) for app ${appId}:\n\n${blocks.join('\n\n')}`;
     }
 
+    case 'set_app_availability': {
+      const appId = String(args.appId);
+      const action = String(args.action);
+      const confirm = args.confirm === true;
+      const requestedTerritories = parseTerritoryList(args.territories);
+
+      const read = await client.getAppAvailability(appId);
+      const availabilities = read.records;
+
+      if (availabilities.length === 0) {
+        return `No se encontró disponibilidad para la app ${appId}. No hay nada que simular.`;
+      }
+
+      // Guarda: una app puede tener más de un registro de disponibilidad, por
+      // ejemplo durante un periodo de reserva. El alcance del cambio sería
+      // ambiguo, así que la simulación se rechaza y no se escribe nada.
+      if (read.recordIds.length > 1) {
+        throw new ToolInputError(
+          `La app ${appId} tiene ${read.recordIds.length} registros de disponibilidad ` +
+            `(${read.recordIds.join(', ')}). ` +
+            'El alcance del cambio sería ambiguo, así que no se escribió nada. ' +
+            'Llama a get_app_availability para ver todos los registros.',
+        );
+      }
+
+      // Guarda: una lista de territorios incompleta no puede decir qué
+      // territorios existen. La simulación se rechaza hasta leer la lista
+      // completa.
+      if (!read.complete) {
+        throw new ToolInputError(
+          `La lista de territorios de la app ${appId} está incompleta: App Store Connect ` +
+            'todavía tenía más páginas cuando se agotó el presupuesto de páginas. No se escribió ' +
+            'nada, porque una lista parcial no puede decir qué territorios existen. Lee la ' +
+            'disponibilidad de nuevo o aumenta el presupuesto de páginas del cliente y reintenta.',
+        );
+      }
+
+      const availability = availabilities[0];
+      const currentTerritories = availability.territories;
+
+      if (currentTerritories.length === 0) {
+        return `La app ${appId} no tiene disponibilidad por territorio. No hay nada que simular.`;
+      }
+
+      const knownTerritories = new Map<string, (typeof currentTerritories)[number]>();
+      for (const territory of currentTerritories) {
+        if (territory.territory) knownTerritories.set(territory.territory, territory);
+      }
+
+      // Una lista vacía se rechaza: se leería como "todos los territorios", y
+      // quien la envíe por error simularía mucho más de lo que pretendía.
+      if (Array.isArray(args.territories) && requestedTerritories.length === 0) {
+        throw new ToolInputError(
+          'El argumento "territories" de la herramienta "set_app_availability" no puede estar ' +
+            'vacío. Omite el argumento para simular todos los territorios.',
+        );
+      }
+
+      const unknownTerritories = requestedTerritories.filter(
+        (territory) => !knownTerritories.has(territory),
+      );
+
+      if (unknownTerritories.length > 0) {
+        throw new ToolInputError(
+          `Código(s) de territorio desconocido(s): ${unknownTerritories.join(', ')}. ` +
+            `La app ${appId} no tiene disponibilidad en: ${unknownTerritories.join(', ')}. ` +
+            `Territorios conocidos: ${[...knownTerritories.keys()].sort().join(', ')}.`,
+        );
+      }
+
+      // Sin lista de territorios se simulan todos los de la app.
+      const targets = requestedTerritories.length > 0
+        ? requestedTerritories
+        : [...knownTerritories.keys()].sort();
+
+      const available = action === 'restore';
+
+      const changes = targets
+        .map((territory) => {
+          const current = knownTerritories.get(territory);
+          return {
+            territory,
+            id: current?.id ?? '',
+            before: current?.available ?? false,
+            after: available,
+            changed: (current?.available ?? false) !== available,
+          };
+        })
+        .sort((a, b) => a.territory.localeCompare(b.territory));
+
+      const changed = changes.filter((change) => change.changed);
+
+      // La escritura real está PENDIENTE y no existe en este candidato. El
+      // cliente no tiene ningún método de escritura, así que ninguna llamada
+      // puede salir, ni siquiera con "confirm": true. La respuesta es siempre
+      // una simulación del cambio que no se aplicó.
+      logger.info('Cambio de disponibilidad simulado', {
+        tool: 'set_app_availability',
+        appId,
+        action,
+        confirmed: confirm,
+        territories: changed.map((change) => change.territory),
+      });
+
+      return renderAvailabilitySimulation(
+        appId,
+        action,
+        changes,
+        changed,
+        targets.length,
+        confirm,
+      );
+    }
+
     default:
       throw new ToolInputError(`Unknown tool: ${name}`);
   }
+}
+
+/**
+ * Read the `territories` argument of a tool call.
+ *
+ * The list is normalised to upper case, because Apple uses upper case
+ * territory codes ("USA", "ESP") and a caller that writes "usa" means the
+ * same territory.
+ */
+function parseTerritoryList(value: unknown): string[] {
+  if (value === undefined || value === null) return [];
+
+  if (!Array.isArray(value)) {
+    throw new ToolInputError(
+      'El argumento "territories" de la herramienta "set_app_availability" debe ser un arreglo ' +
+        'de códigos de territorio.',
+    );
+  }
+
+  const codes: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string' || item.trim().length === 0) {
+      throw new ToolInputError(
+        'El argumento "territories" de la herramienta "set_app_availability" debe contener solo ' +
+          'códigos de territorio como cadenas de texto.',
+      );
+    }
+    const code = item.trim().toUpperCase();
+    if (!codes.includes(code)) codes.push(code);
+  }
+
+  return codes;
+}
+
+/**
+ * Render the answer of a `set_app_availability` call.
+ *
+ * The call is always a simulation: this candidate has no write path at all,
+ * so the answer states that nothing was written and shows the plan (before
+ * and after) for every territory.
+ */
+function renderAvailabilitySimulation(
+  appId: string,
+  action: string,
+  changes: { territory: string; before: boolean; after: boolean; changed: boolean }[],
+  changed: { territory: string }[],
+  targetCount: number,
+  confirm: boolean,
+): string {
+  const verb = action === 'remove' ? 'retirar de la venta' : 'reactivar la venta';
+
+  const lines = [
+    `SIMULACIÓN: no se escribió nada para la app ${appId}.`,
+    'La herramienta set_app_availability solo simula: en este candidato no existe ningún camino ' +
+      'de escritura, así que ninguna solicitud de escritura sale hacia App Store Connect, ni ' +
+      'siquiera con "confirm": true.',
+    'Motivo: la documentación de Apple no describe cómo retirar de la venta una app ya ' +
+      'publicada mediante la API, ni si POST /v2/appAvailabilities reemplaza o combina la ' +
+      'disponibilidad existente. Por eso la operación de retirar o reactivar la venta de una app ' +
+      'publicada queda PENDIENTE.',
+    '',
+    `Acción simulada: ${action} (${verb}).`,
+    `Confirmación recibida: ${confirm ? 'sí ("confirm": true)' : 'no'}. La confirmación no cambia ` +
+      'nada: la operación sigue siendo una simulación.',
+    `Territorios seleccionados: ${targetCount}.`,
+    `Territorios que cambiarían: ${changed.length}.`,
+  ];
+
+  if (changed.length === 0) {
+    lines.push('Ningún territorio cambiaría: ya están en el estado solicitado.');
+  } else {
+    for (const change of changes) {
+      const state = change.changed
+        ? `${change.before ? 'disponible' : 'no disponible'} → ${change.after ? 'disponible' : 'no disponible'}`
+        : `ya ${change.after ? 'disponible' : 'no disponible'}`;
+      lines.push(`  • ${change.territory}: ${state}`);
+    }
+  }
+
+  lines.push(
+    '',
+    'Para cambiar el estado de verdad, hazlo en la interfaz de App Store Connect. Consulta el ' +
+      'estado con get_app_availability.',
+  );
+
+  return lines.join('\n');
 }

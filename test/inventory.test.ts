@@ -1,9 +1,9 @@
 /**
  * Inventory invariant.
  *
- * The read-only guarantee of this server rests on a single file: the tool
- * inventory in `src/tools.ts`. This suite locks that guarantee, so a write
- * capability cannot enter the server by accident.
+ * The tool inventory in `src/tools.ts` is the single source of truth for what
+ * the server exposes. This suite locks it, so a write capability cannot enter
+ * the server by accident: the server ships no write tool at all.
  */
 
 import assert from 'node:assert/strict';
@@ -12,6 +12,7 @@ import {
   APP_SCOPED_TOOLS,
   TOOLS,
   TOOL_NAMES,
+  WRITE_TOOLS,
   WRITE_VERB_PREFIXES,
   isWriteToolName,
 } from '../src/tools.js';
@@ -24,6 +25,40 @@ describe('tool inventory invariant', () => {
       writeTools.map((tool) => tool.name),
       [],
       'The inventory must not contain a tool whose name looks like a mutation',
+    );
+  });
+
+  it('declares no write tool', () => {
+    assert.equal(
+      WRITE_TOOLS.size,
+      0,
+      `This server writes nothing, so WRITE_TOOLS must be empty, but it holds: ${[
+        ...WRITE_TOOLS,
+      ].join(', ')}`,
+    );
+  });
+
+  it('marks every tool with readOnlyHint', () => {
+    for (const tool of TOOLS) {
+      // The simulation tool is the only one that is not a plain read: it
+      // describes a destructive operation, so it declares readOnlyHint false.
+      const expected = tool.name === 'set_app_availability' ? false : true;
+
+      assert.equal(
+        tool.annotations?.readOnlyHint,
+        expected,
+        `The tool ${tool.name} must declare readOnlyHint: ${expected}`,
+      );
+    }
+  });
+
+  it('marks the simulation tool as destructive', () => {
+    const tool = TOOLS.find((candidate) => candidate.name === 'set_app_availability');
+    assert.ok(tool, 'The simulation tool set_app_availability is not in the inventory');
+    assert.equal(
+      tool.annotations?.destructiveHint,
+      true,
+      'The simulation tool set_app_availability must declare destructiveHint: true',
     );
   });
 

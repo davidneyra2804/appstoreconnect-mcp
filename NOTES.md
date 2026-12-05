@@ -7,13 +7,13 @@ This document covers the architecture, tool contracts, publishing, and known iss
 
 ## 1. What the server does
 
-A read-only MCP server for the public App Store Connect API, using a local stdio transport.
+An MCP server for the public App Store Connect API, using a local stdio transport.
 
 | Included | Out of scope (later phases) |
 | --- | --- |
 | Local stdio transport | HTTP / OAuth transport |
 | `list_apps`, `get_app` | Numerical data from an analytics report |
-| `list_app_store_versions` | Write operations |
+| `list_app_store_versions` | Write operations other than availability |
 | `list_builds` (TestFlight) | |
 | `list_beta_groups` (TestFlight) | |
 | `list_customer_reviews` | |
@@ -23,9 +23,14 @@ A read-only MCP server for the public App Store Connect API, using a local stdio
 | `get_app_availability` (availability) | |
 | `get_in_app_purchases` (in-app purchases) | |
 | `get_analytics` (analytics report requests) | |
+| `set_app_availability` (simulation only: it takes an app out of sale, or puts it back. **It writes nothing**) | |
 
-The server sends only `GET` requests. The client has no methods that send `POST`,
-`PATCH`, `PUT`, or `DELETE` requests.
+Every tool reads with `GET`. The server has **no write path**: the client has no generic request
+method and no write method at all, so no non-`GET` verb can be expressed.
+
+`set_app_availability` only **simulates** the change of the availability of an app. The real
+operation of taking a published app out of sale, or of putting it back on sale, is **pending**,
+because the Apple documentation does not describe how to do it through the API. See section 7.
 
 ---
 
@@ -35,7 +40,7 @@ The server sends only `GET` requests. The client has no methods that send `POST`
 | --- | --- |
 | `src/tools.ts` | Tool inventory and authoritative list of what the server exposes |
 | `src/config.ts` | Reads and validates environment variables, including scope settings |
-| `src/appstore-client.ts` | App Store Connect client that signs ES256 JWTs and sends `GET` requests |
+| `src/appstore-client.ts` | App Store Connect client that signs ES256 JWTs and sends `GET` requests. It has no write method |
 | `src/scope.ts` | Checks app scope before each request |
 | `src/sales-report.ts` | Reads the sales report (gzip-compressed TSV) |
 | `src/logger.ts` | Logs to `stderr` and redacts secrets |
@@ -49,14 +54,25 @@ The server sends only `GET` requests. The client has no methods that send `POST`
 
 `src/tools.ts` defines the inventory. The test suite checks that the registered tools match the
 list **exactly**. A tool name with a write verb prefix (`create`, `update`, `delete`, `submit`, …)
-fails the test.
+must be listed in `WRITE_TOOLS`, otherwise the test fails. `WRITE_TOOLS` is **empty**, so a new
+write cannot enter the inventory by accident.
+
+The only exception to the name-based check is `SIMULATION_TOOLS`, which holds
+`set_app_availability`. Its name starts with "set", but it only simulates the change: it reads the
+state and writes nothing. The exception is declared on purpose, so the check stays conservative for
+every other tool.
+
+Every tool carries MCP annotations. The reads declare `readOnlyHint: true`; the simulation declares
+`readOnlyHint: false` and `destructiveHint: true`, because the operation it describes (retirar o
+reactivar la venta de una app) is destructive, even though the tool itself writes nothing.
 
 The server rejects unknown, missing, or out-of-range arguments before sending any network request.
 
-The inventory contains **12 read-only tools**: the original seven (`list_apps`, `get_app`,
+The inventory contains **13 tools**: **12 reads** — the original seven (`list_apps`, `get_app`,
 `list_app_store_versions`, `list_builds`, `list_beta_groups`, `list_customer_reviews`,
 `get_sales_report`) and the five covering app information, pricing, availability, in-app purchases,
-and analytics described in section 6.
+and analytics described in section 6 — plus **`set_app_availability`**, the simulation described in
+section 7. The server writes nothing to the App Store Connect API.
 
 `APP_SCOPED_TOOLS` lists the tools scoped to one app. It includes every tool that takes `appId`.
 The suite checks that each scoped tool declares and requires `appId`. Requiring it prevents calls
@@ -79,6 +95,13 @@ limited to that app.
 The server rejects `APPLE_APP_STORE_ID` at startup and tells you which variable to use. The old
 name was ambiguous because the documentation referred to the App Store ID while the tools identified
 apps by `id`. Requiring the correct variable avoids rejecting the app you intended to allow.
+
+### No write switch
+
+There is **no** variable that enables a write. The previous candidate had
+`APPSTORE_ENABLE_AVAILABILITY_WRITE=1`; this candidate does not read it, and the configuration
+object has no field for it. The client has no write method at all, so no write request can leave
+the process. See section 7.
 
 ---
 
@@ -162,13 +185,29 @@ territory. Each entry includes the customer price (`customerPrice`), developer p
 
 | | |
 | --- | --- |
-| Endpoint | `GET /v1/apps/{id}/appAvailabilityV2` |
-| Parameters | `include=territoryAvailabilities`, `limit[territoryAvailabilities]` |
+| Endpoints | `GET /v1/apps/{id}/appAvailabilityV2`, then `GET /v2/appAvailabilities/{id}/territoryAvailabilities` |
+| Parameters | `include=territoryAvailabilities`, `limit[territoryAvailabilities]`, `include=territory`, `limit` |
 | Scopes | No additional scopes |
 
-The tool returns the app's availability record with an inline entry for each territory. Each entry
+The tool returns the app's availability record with an entry for each territory. Each entry
 includes whether the app is available, its release date, pre-order details (`preOrderEnabled`,
 `preOrderPublishDate`), and content statuses (`contentStatuses`).
+
+**Why two endpoints**
+
+Apple documents a **maximum of 50** for `limit[territoryAvailabilities]` on
+`GET /v1/apps/{id}/appAvailabilityV2`. Asking for more returns `400` with
+`maximum allowable limit is '50'`. The limit applies to the **included** side of the response,
+so the inline territories are paged with the `links.next` of that set.
+
+The tool therefore reads the availability record from the v1 endpoint with
+`limit[territoryAvailabilities]=50`, and then reads the territory availabilities from
+`GET /v2/appAvailabilities/{id}/territoryAvailabilities`, which accepts a `limit` of up to **200**
+and is paginated the same way. The v2 endpoint is also the one that returns the **resource id** of
+each territory availability.
+
+Both endpoints are paged to exhaustion, so the result holds **every** territory of the app and
+not only the first page.
 
 **Limitations**
 
@@ -178,6 +217,10 @@ includes whether the app is available, its release date, pre-order details (`pre
   name. To look up the name, use `GET /v1/territories` separately.
 - The app can have **more than one** availability record, for example during a pre-order period.
   The tool returns a list to cover this case.
+- The page budget of the client is `maxPages` (10 by default). A territory list longer than that
+  many pages is truncated, the client logs a warning, and the answer of the tool ends with a
+  warning that the territory list is incomplete. The simulation of `set_app_availability`
+  is refused when the list is incomplete.
 
 ### `get_in_app_purchases`
 
@@ -243,7 +286,168 @@ produced (`APP_USAGE`, `APP_STORE_ENGAGEMENT`, `COMMERCE`, `FRAMEWORK_USAGE`, `P
 
 ---
 
-## 7. stdio transport
+## 7. `set_app_availability`
+
+Esta herramienta **solo simula** el cambio de disponibilidad de una app. El servidor no
+escribe nada en la API de App Store Connect.
+
+**El camino de escritura no existe en este candidato.** El cliente (`src/appstore-client.ts`)
+no tiene ningún método de escritura: solo tiene lectores `GET`, y no existe un método
+`request` genérico que acepte un verbo cualquiera, así que ninguna escritura se puede expresar.
+Por eso no sale ninguna solicitud `POST`, `PATCH` o `DELETE` hacia App Store Connect, ni
+siquiera con `"confirm": true` y aunque la variable experimental del candidato anterior esté
+presente en el entorno.
+
+La operación real de **retirar de la venta** o **reactivar la venta** de una app publicada
+queda **PENDIENTE**. El simulador existe para que se pueda revisar el plan del cambio (estado
+antes y después, territorio por territorio) antes de que exista una escritura verificada.
+
+| | |
+| --- | --- |
+| Endpoints de lectura | `GET /v1/apps/{id}/appAvailabilityV2`, `GET /v2/appAvailabilities/{id}/territoryAvailabilities` |
+| Endpoint de escritura | Ninguno. La operación real está pendiente |
+| Esquema del cuerpo de escritura | `AppAvailabilityV2CreateRequest` (solo en la rama experimental, ver abajo) |
+| Alcance | El rol de la clave de API necesita *Editar precios y disponibilidad de la app* (sin confirmar) |
+| Interruptor de escritura | No existe. Ninguna variable de entorno habilita una escritura |
+
+### Parámetros que admite la simulación
+
+| Argumento | Obligatorio | Descripción |
+| --- | --- | --- |
+| `appId` | Sí | El id de la app en App Store Connect (el id opaco del recurso `apps`) |
+| `action` | Sí | `remove` simula retirar la app de la venta, `restore` simula volver a ponerla en venta |
+| `territories` | No | Códigos de territorio, por ejemplo `["USA","ESP"]`. Si se omite, se simulan todos los territorios de la app |
+| `confirm` | No | Debe ser exactamente el booleano `true` para confirmar la simulación. No habilita ninguna escritura |
+
+**Comportamiento**
+
+1. La herramienta **lee** la disponibilidad actual de la app.
+2. **Valida** la petición: los códigos de territorio deben existir en la disponibilidad de la
+   propia app, una lista `territories` vacía se rechaza, y la app debe estar dentro del
+   alcance configurado.
+3. Devuelve siempre la **simulación** del cambio: qué territorios se seleccionarían, cuáles
+   cambiarían y el estado de cada uno antes y después. No envía ningún cuerpo de petición.
+4. La respuesta indica que no se escribió nada y por qué la operación real sigue pendiente.
+
+La herramienta nunca elimina la app y nunca cambia el precio.
+
+### Por qué la operación real está pendiente
+
+La documentación de Apple para `POST /v2/appAvailabilities` titula el endpoint *Create an app
+pre-order* (*Create an app pre-order and set the expected app release date*). La documentación
+**no** describe, en palabras:
+
+- cómo **retirar de la venta una app ya publicada** mediante la API;
+- si la petición **reemplaza** toda la configuración de disponibilidad o la **combina** con la
+  que ya existe;
+- qué errores devuelve, ni qué rol de clave de API necesita.
+
+Por eso la escritura no se ha integrado en este candidato. El trabajo experimental que la
+intentó se conserva, para revisión, en la rama `experimental/vyra-67-write-path` (SHA
+`d551521da5f18e3ede7a44298a5804ef1ab89d1c`), **fuera** de este candidato. Ese trabajo incluye
+el interruptor experimental `APPSTORE_ENABLE_AVAILABILITY_WRITE=1`, el método
+`createAppAvailability` y las guardas de la escritura; ninguno de ellos está aquí.
+
+### Las guardas que rechazan la simulación
+
+Cada guarda impide la simulación, y cada guarda tiene una prueba que lo demuestra.
+
+| Guarda | Motivo |
+| --- | --- |
+| La app tiene **más de un registro de disponibilidad** | El alcance del cambio sería ambiguo. El código anterior tomaba `availabilities[0]` en silencio, lo que podía tocar el registro equivocado y dejar el otro intacto |
+| La **lista de territorios está incompleta** | Una lista parcial no puede decir qué territorios existen, ni probar que los territorios no tocados conservan su estado. La lista es parcial cuando se agota el presupuesto de páginas con una página todavía pendiente |
+| El código de territorio es desconocido | La app no tiene disponibilidad en ese territorio |
+| La lista `territories` está vacía | Una lista vacía se leería como *todos los territorios* |
+| La app está fuera del alcance configurado | El alcance del servidor prohíbe esa app |
+| `confirm` no es exactamente `true` | La llamada sin confirmar no se procesa. La cadena `"true"` se rechaza en la validación de argumentos |
+| `action` no es `remove` ni `restore` | Solo se admiten esas dos acciones |
+
+La lectura de `get_app_availability` avisa cuando la lista de territorios está incompleta, así
+que una respuesta parcial nunca se presenta como una completa.
+
+### References oficiales de Apple
+
+- [App availability](https://developer.apple.com/documentation/appstoreconnectapi/app-availability)
+  — la página de la disponibilidad en la documentación de la API de App Store Connect.
+- [POST /v2/appAvailabilities](https://developer.apple.com/documentation/appstoreconnectapi/post-v2-appavailabilities)
+  — la escritura. Apple la titula *Create an app pre-order*, y el cuerpo es
+  `AppAvailabilityV2CreateRequest`. **No está integrada en este candidato.**
+- [GET /v1/apps/{id}/appAvailabilityV2](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-apps-_id_-appavailabilityv2)
+  — el registro de disponibilidad. Documenta el máximo de **50** para
+  `limit[territoryAvailabilities]`.
+- [GET /v2/appAvailabilities/{id}/territoryAvailabilities](https://developer.apple.com/documentation/appstoreconnectapi/get-v2-appavailabilities-_id_-territoryavailabilities)
+  — la lista de territorios. Documenta un máximo de **200** para `limit`.
+- [PATCH /v1/territoryAvailabilities/{id}](https://developer.apple.com/documentation/appstoreconnectapi/patch-v1-territoryavailabilities-_id_)
+  — *Modify the territory availability for an app pre-order*. Cambia la fecha de publicación y
+  el estado de reserva de **una** disponibilidad territorial. **No** cambia la marca
+  `available`, así que no es el endpoint para retirar una app de la venta.
+
+### Roles del portal frente al rol de la clave de API
+
+Estos dos conceptos se confunden con frecuencia, y conviene separarlos:
+
+**Los roles del portal de App Store Connect** describen qué puede hacer una persona dentro de la
+interfaz web. La ayuda de Apple describe *Remove App From Sale* únicamente en la **interfaz
+web**, para los roles **Account Holder** (titular de la cuenta), **Admin** (administrador) y
+**App Manager** (gestor de apps). Ese es un permiso del portal, y **no** dice nada sobre la
+API.
+
+**El rol de una clave de API** es un atributo distinto, que se asigna a la clave cuando se
+crea. La [página de Program Roles](https://developer.apple.com/support/roles/) de Apple lista
+*Edit app pricing and availability* con acceso completo para **Account Holder**, **Admin** y
+**App Manager**.
+
+**Lo que sigue sin confirmar:** la documentación de Apple nombra el permiso *Edit app pricing
+and availability*, pero **no** nombra el rol que una clave de API necesita para una escritura de
+este tipo, ni confirma que ese permiso baste para retirar de la venta una app ya publicada.
+El permiso *Remove and restore apps*, que Apple concede solo a **Account Holder** y **Admin**,
+es un permiso **distinto**: cubre **eliminar** la app de la cuenta, no cambiar su
+disponibilidad por territorio. Este servidor nunca elimina la app.
+
+La clave de API debe además pertenecer al equipo que posee la app. Una clave de equipo alcanza
+todas las apps del equipo; una clave individual solo alcanza las apps de quien la creó.
+
+### Limitaciones
+
+- El simulador solo cambia la marca `available` en su respuesta. No cambia el precio, la fecha
+  de publicación, el estado de reserva ni los estados de contenido.
+- **No hay escritura.** La operación real de retirar o reactivar la venta de una app publicada
+  está pendiente, y no hay ninguna forma de habilitarla en este candidato.
+- La herramienta rechaza la simulación cuando la app tiene **más de un registro de
+  disponibilidad**, porque el alcance del cambio sería ambiguo.
+- La herramienta rechaza la simulación cuando la lista de territorios no se pudo leer
+  **completa**. Una lista parcial no puede decir qué territorios existen.
+- El plan muestra solo los **territorios seleccionados**. Para ver la lista completa de
+  territorios, llama a `get_app_availability`.
+- La simulación no reserva nada: el estado real puede cambiar entre la simulación y la
+  operación que se hará en la interfaz de App Store Connect.
+
+### Qué queda pendiente
+
+- Confirmar, con Apple o contra una cuenta real, si `POST /v2/appAvailabilities` retira de la
+  venta una app ya publicada, y si reemplaza o combina la disponibilidad existente.
+- Confirmar el **rol de clave de API** que el endpoint necesita. La documentación nombra el
+  permiso *Edit app pricing and availability*, pero no nombra el rol para una escritura de este
+  tipo, ni confirma que baste para una app publicada.
+- Confirmar los errores que devuelve el endpoint, y convertirlos en mensajes precisos.
+- Una vez confirmado el contrato, la escritura puede dejar el estado experimental y pasar a
+  ser normal, y la guarda del registro de disponibilidad múltiple se puede resolver
+  dejando que quien llama elija el registro.
+
+El trabajo experimental que intenta la escritura está en la rama
+`experimental/vyra-67-write-path`, para su revisión. No está integrado en este candidato.
+
+**References oficiales sobre el rol de la clave**
+
+- [Apple Developer Program Roles](https://developer.apple.com/support/roles/) — la tabla de
+  permisos de App Store Connect.
+- [Creating API Keys for App Store Connect API](https://developer.apple.com/documentation/appstoreconnectapi/creating-api-keys-for-app-store-connect-api)
+  — cómo asignar un rol a una clave, y la diferencia entre las claves de equipo y las
+  individuales.
+
+---
+
+## 8. stdio transport
 
 `stdout` carries only the MCP protocol's JSON-RPC frames. All diagnostics, warnings,
 and traces go to `stderr`.
@@ -256,7 +460,7 @@ If required configuration is missing, the server writes the error to `stderr`, l
 
 ---
 
-## 8. Log security
+## 9. Log security
 
 - All diagnostics go to `stderr`. `stdout` carries only JSON-RPC.
 - The logger redacts secret values before writing. It replaces values under secret field names (`privateKey`, `authorization`, `token`, …) with a non-reversible fingerprint.
@@ -265,14 +469,14 @@ If required configuration is missing, the server writes the error to `stderr`, l
 
 ---
 
-## 9. Comparison with `ryaker/appstore-connect-mcp`
+## 10. Comparison with `ryaker/appstore-connect-mcp`
 
 [ryaker/appstore-connect-mcp](https://github.com/ryaker/appstore-connect-mcp) (MIT) remains the
 reference project in this domain. This repository is a separate implementation with its own scope.
 
 | | upstream | this repository |
 | --- | --- | --- |
-| Tools | 15, including write tools | 12, all read-only |
+| Tools | 15, including write tools | 13: 12 read, plus `set_app_availability`, which only simulates |
 | Transport | HTTP, stdio, and SSE, with OAuth2/Auth0 | Local stdio |
 | Packaging | npm, Docker, Vercel, Smithery, MCP Registry | npm |
 | Authentication | API key or OAuth2/Auth0 | API key (`.p8`) |
@@ -280,7 +484,7 @@ reference project in this domain. This repository is a separate implementation w
 
 What this repository improves:
 
-- **Read-only by design.** The inventory lives in `src/tools.ts`. The test suite checks that the registered tools match it exactly and that the server exposes zero write tools.
+- **No write at all.** The inventory lives in `src/tools.ts`. The test suite checks that the registered tools match it exactly and that no registered tool writes. The client exposes no generic request method and no write method, so no non-`GET` verb can leave the process. `set_app_availability` only simulates the change of the availability of an app.
 - **The server checks app scope before every request.**
 - **`stdout` is reserved for protocol messages.** Diagnostics and traces go to `stderr`, and the logger redacts secrets before writing.
 - **The server parses the Apple sales report directly.** It reads a gzip-compressed TSV of subtype `SUMMARY`, reports proceeds per currency, and keeps totals for each currency separate. The equivalent upstream tool remains broken on `main`. Upstream PR #5 fixes it and was still open when checked on 2026-11-17.
@@ -291,7 +495,7 @@ A possible future addition from upstream is an HTTP transport that binds to `127
 
 ---
 
-## 10. npm publishing
+## 11. npm publishing
 
 The package is published to the public npm registry as
 `@davidneyra2804/appstoreconnect-mcp`.
@@ -380,7 +584,7 @@ authorizes publishing, which keeps the workflow short.
 
 ---
 
-## 11. Troubleshooting
+## 12. Troubleshooting
 
 ### Installation
 
@@ -418,7 +622,7 @@ or GitLab CI.
 
 ---
 
-## 12. Development, testing, and CI
+## 13. Development, testing, and CI
 
 ```bash
 npm run build                 # compilar a dist/
@@ -434,7 +638,7 @@ also checks the repository for organization names.
 
 ---
 
-## 13. HTTP transport (later phase)
+## 14. HTTP transport (later phase)
 
 HTTP transport is **planned**. Its implementation must meet these requirements:
 

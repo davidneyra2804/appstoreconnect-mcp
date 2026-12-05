@@ -24,6 +24,8 @@ export interface RecordedRequest {
   url: string;
   method: string;
   headers: Record<string, string>;
+  /** The raw request body, for the write requests. */
+  body: string | undefined;
 }
 
 /**
@@ -34,7 +36,11 @@ export interface RecordedRequest {
  */
 export class FakeAppStoreApi {
   readonly requests: RecordedRequest[] = [];
+  /** The bodies of the write requests, parsed as JSON. */
+  readonly bodies: unknown[] = [];
   private readonly routes: Map<string, (url: URL) => unknown> = new Map();
+  private readonly exactUrls: Map<string, () => unknown> = new Map();
+  private readonly urlPrefixes: Map<string, () => unknown> = new Map();
 
   /** Register a JSON body for a path prefix. */
   on(pathPrefix: string, body: unknown): this {
@@ -79,6 +85,35 @@ export class FakeAppStoreApi {
   }
 
   /**
+   * Register a response for one exact URL, query string included.
+   *
+   * The paginated endpoints return an absolute URL in `links.next`, and that
+   * URL carries a query string. A test that needs a second page registers it
+   * with this method.
+   */
+  onUrl(url: string, body: unknown): this {
+    this.exactUrls.set(url, () =>
+      typeof body === 'function' ? (body as () => unknown)() : body,
+    );
+    return this;
+  }
+
+  /**
+   * Register a response for every URL that starts with a prefix.
+   *
+   * The paginated endpoints build the URL of the next page from a cursor, so
+   * the exact URL of every page is not known in advance. This method matches
+   * on the start of the URL, query string included, and it answers every
+   * page of the endpoint.
+   */
+  onUrlPrefix(urlPrefix: string, body: unknown): this {
+    this.urlPrefixes.set(urlPrefix, () =>
+      typeof body === 'function' ? (body as () => unknown)() : body,
+    );
+    return this;
+  }
+
+  /**
    * Register a binary response for a path prefix.
    *
    * The sales report is served as a gzipped TSV, so it cannot travel through
@@ -99,7 +134,35 @@ export class FakeAppStoreApi {
         headers[key.toLowerCase()] = value;
       }
 
-      this.requests.push({ url, method: init.method ?? 'GET', headers });
+      this.requests.push({
+        url,
+        method: init.method ?? 'GET',
+        headers,
+        body: typeof init.body === 'string' ? init.body : undefined,
+      });
+
+      if (typeof init.body === 'string') {
+        try {
+          this.bodies.push(JSON.parse(init.body));
+        } catch {
+          this.bodies.push(init.body);
+        }
+      }
+
+      // An exact URL match wins: it is how a paginated second page is
+      // registered, because the URL of that page carries a query string.
+      const exact = this.exactUrls.get(url);
+      if (exact) {
+        return this.respond(exact(), url);
+      }
+
+      // A URL prefix match comes next: it answers every page of a paginated
+      // endpoint, because the cursor of each page is not known in advance.
+      for (const [prefix, handler] of this.urlPrefixes) {
+        if (url.startsWith(prefix)) {
+          return this.respond(handler(), url);
+        }
+      }
 
       for (const [prefix, handler] of this.routes) {
         // Match the exact path first, then fall back to a prefix match.
@@ -423,6 +486,33 @@ export function territoryAvailabilityFixture(
     },
     ...overrides,
   };
+}
+
+/**
+ * A territory availability fixture for one territory, with its own id.
+ *
+ * The `id` is what the write path sends back to Apple, so a test that
+ * asserts the body of the POST needs a fixture whose id is known.
+ */
+export function territoryAvailabilityFor(
+  territory: string,
+  id: string,
+  available = true,
+): Record<string, unknown> {
+  return territoryAvailabilityFixture({
+    id,
+    attributes: {
+      available,
+      releaseDate: '2026-01-10',
+      preOrderEnabled: false,
+      preOrderPublishDate: null,
+      contentStatuses: ['AVAILABLE_FOR_SALE'],
+    },
+    relationships: {
+      territory: { data: { id: territory, type: 'territories' } },
+      appAvailabilityV2: { data: { id: 'av1', type: 'appAvailabilities' } },
+    },
+  });
 }
 
 /** An in-app purchase fixture. */
