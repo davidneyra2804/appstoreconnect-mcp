@@ -1,9 +1,10 @@
 /**
  * Inventory invariant.
  *
- * The read-only guarantee of this server rests on a single file: the tool
- * inventory in `src/tools.ts`. This suite locks that guarantee, so a write
- * capability cannot enter the server by accident.
+ * The tool inventory in `src/tools.ts` is the single source of truth for what
+ * the server exposes. This suite locks it, so a write capability cannot enter
+ * the server by accident: the only write the server ships is the one declared
+ * in `WRITE_TOOLS`.
  */
 
 import assert from 'node:assert/strict';
@@ -12,19 +13,55 @@ import {
   APP_SCOPED_TOOLS,
   TOOLS,
   TOOL_NAMES,
+  WRITE_TOOLS,
   WRITE_VERB_PREFIXES,
   isWriteToolName,
 } from '../src/tools.js';
 
 describe('tool inventory invariant', () => {
-  it('exposes no write tool', () => {
+  it('exposes no write tool other than the declared ones', () => {
     const writeTools = TOOLS.filter((tool) => isWriteToolName(tool.name));
 
     assert.deepEqual(
       writeTools.map((tool) => tool.name),
-      [],
-      'The inventory must not contain a tool whose name looks like a mutation',
+      [...WRITE_TOOLS],
+      'The inventory must not contain a tool whose name looks like a mutation unless it is declared in WRITE_TOOLS',
     );
+  });
+
+  it('declares every write tool in the inventory', () => {
+    for (const name of WRITE_TOOLS) {
+      const tool = TOOLS.find((candidate) => candidate.name === name);
+      assert.ok(tool, `The declared write tool ${name} is not in the inventory`);
+      assert.equal(
+        tool.annotations?.readOnlyHint,
+        false,
+        `The write tool ${name} must declare readOnlyHint: false`,
+      );
+    }
+  });
+
+  it('marks every read tool with readOnlyHint', () => {
+    for (const tool of TOOLS) {
+      if (WRITE_TOOLS.has(tool.name)) continue;
+      assert.equal(
+        tool.annotations?.readOnlyHint,
+        true,
+        `The read tool ${tool.name} must declare readOnlyHint: true`,
+      );
+    }
+  });
+
+  it('marks the write tool as destructive', () => {
+    for (const name of WRITE_TOOLS) {
+      const tool = TOOLS.find((candidate) => candidate.name === name);
+      assert.ok(tool, `The declared write tool ${name} is not in the inventory`);
+      assert.equal(
+        tool.annotations?.destructiveHint,
+        true,
+        `The write tool ${name} must declare destructiveHint: true`,
+      );
+    }
   });
 
   it('has no duplicate tool name', () => {
@@ -83,6 +120,7 @@ describe('write name detection', () => {
 
   it('does not flag a read tool', () => {
     for (const name of TOOL_NAMES) {
+      if (WRITE_TOOLS.has(name)) continue;
       assert.equal(isWriteToolName(name), false, `The read tool ${name} was flagged as a write`);
     }
   });

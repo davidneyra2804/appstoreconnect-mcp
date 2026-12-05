@@ -10,6 +10,7 @@ import { describe, it } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createMcpServer } from '../src/server.js';
+import { WRITE_TOOLS } from '../src/tools.js';
 import {
   FakeAppStoreApi,
   SCOPE,
@@ -466,11 +467,12 @@ describe('tool inventory', () => {
 
     const names = listed.tools.map((tool) => tool.name);
     assert.ok(names.includes('get_sales_report'));
-    assert.equal(
-      names.filter((name) => /^(create|update|delete|set|post|patch|write|modify|upload|submit)/.test(name))
-        .length,
-      0,
-      'The inventory must not contain a write tool',
+    assert.deepEqual(
+      names.filter((name) =>
+        /^(create|update|delete|set|post|patch|write|modify|upload|submit)/.test(name),
+      ),
+      [...WRITE_TOOLS],
+      'The inventory must contain only the declared write tools',
     );
 
     await client.close();

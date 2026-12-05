@@ -203,6 +203,11 @@ describe('get_app_availability', () => {
       [appAvailabilityFixture()],
       [territoryAvailabilityFixture(), territoryFixture()],
     );
+    api.onDocumentWithIncluded(
+      '/v2/appAvailabilities/av1/territoryAvailabilities',
+      [territoryAvailabilityFixture()],
+      [territoryFixture()],
+    );
 
     const { client, server } = await connect(api);
     const result = await client.callTool({

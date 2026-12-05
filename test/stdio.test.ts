@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
+import { WRITE_TOOLS } from '../src/tools.js';
 import { makeTestKeyPair } from './fixtures.js';
 
 // `import.meta.dirname` needs Node 20.11, and the CI matrix runs Node 18.
@@ -153,11 +154,11 @@ describe('stdio transport', () => {
     }
 
     // The startup diagnostics must be on stderr instead.
-    assert.match(result.stderr, /Starting read-only App Store Connect MCP server/);
+    assert.match(result.stderr, /Starting App Store Connect MCP server/);
     assert.match(result.stderr, /Server connected over stdio/);
   });
 
-  it('lists the read-only tools over stdio', async () => {
+  it('lists the tools over stdio', async () => {
     const result = await runStdio([
       INITIALIZE,
       {
@@ -188,12 +189,15 @@ describe('stdio transport', () => {
       'list_beta_groups',
       'list_builds',
       'list_customer_reviews',
+      'set_app_availability',
     ]);
 
+    // The inventory holds exactly one write tool, and it is declared.
     for (const name of names) {
+      if (WRITE_TOOLS.has(name)) continue;
       assert.ok(
         !/^(create|update|delete|remove|add|set|submit|upload|cancel|revoke)/.test(name),
-        `The stdio inventory exposes a write tool: ${name}`,
+        `The stdio inventory exposes an undeclared write tool: ${name}`,
       );
     }
   });
