@@ -123,7 +123,7 @@ npm ci && npm run build && npm test
 son las pruebas de escritura que este candidato ya no necesita: se sustituyen por las
 pruebas de **cero escritura**, que son la prueba de aceptación pedida.
 
-Salida completa: [Salida de pruebas del PR #14 (SHA final 0163e7f)](/api/attachments/e5f9a2c0-9947-4bcb-8de9-ff8cd2ebac89/content)
+Salida completa: [Salida de pruebas del PR #14 (cabeza d14f782)](/api/attachments/60950cbb-4778-4d2e-883d-615b522fb08f/content)
 
 ## Prueba de aceptación
 
