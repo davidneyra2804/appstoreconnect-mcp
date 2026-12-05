@@ -16,7 +16,7 @@ documentada.
 | --- | --- |
 | Rama del PR | `feature/vyra-67-availability` |
 | SHA base (`origin/main`) | `0baaaf9f38342d9aa03f8f7f00aaaaaae5884369` (v0.3.1) |
-| SHA revisado | `2e4cb5ef5310d2a9fd7c27fccfc1b8118232f2c2` |
+| SHA revisado | `0163e7ff57240b1859e554e6556ca9cbc8f4a622` |
 | SHA del candidato anterior | `d551521da5f18e3ede7a44298a5804ef1ab89d1c` |
 | Rama experimental | `experimental/vyra-67-write-path` @ `d551521da5f18e3ede7a44298a5804ef1ab89d1c` |
 | Estado del PR | OPEN, MERGEABLE, base `main` |
@@ -25,7 +25,7 @@ Commits del candidato, sobre `d551521`:
 
 - `f7e0c36` — feat: eliminar el camino de escritura de `set_app_availability`
 - `f59ae16` — test: acreditar cero solicitudes de escritura con confirmación expresa
-- `2e4cb5e` — docs: documentar la simulación en español
+- `0163e7f` — docs: documentar la simulación en español
 
 ## Qué cambió
 
@@ -42,7 +42,7 @@ Eliminado del candidato:
 | `APPSTORE_ENABLE_AVAILABILITY_WRITE` como interruptor | ya no se lee |
 | `WRITE_TOOLS = {'set_app_availability'}` | `WRITE_TOOLS` vacío |
 
-Auditoría estática sobre el SHA `2e4cb5e` (clon limpio):
+Auditoría estática sobre el SHA `0163e7f` (clon limpio):
 
 - `grep -rn "method: *'POST'|'PATCH'|'PUT'|'DELETE'" src/` → **ningún resultado**
 - Los dos únicos puntos de salida HTTP (`src/appstore-client.ts:325` y `:386`) usan
@@ -122,7 +122,7 @@ npm ci && npm run build && npm test
 son las pruebas de escritura que este candidato ya no necesita: se sustituyen por las
 pruebas de **cero escritura**, que son la prueba de aceptación pedida.
 
-Salida completa: [Salida de pruebas del PR #14 (SHA 2e4cb5e)](/api/attachments/5ba8fa5a-9866-4366-b156-f83a9d414aed/content)
+Salida completa: [Salida de pruebas del PR #14 (SHA final 0163e7f)](/api/attachments/e5f9a2c0-9947-4bcb-8de9-ff8cd2ebac89/content)
 
 ## Prueba de aceptación
 
