@@ -7,13 +7,13 @@ This document covers the architecture, tool contracts, publishing, and known iss
 
 ## 1. What the server does
 
-A read-only MCP server for the public App Store Connect API, using a local stdio transport.
+An MCP server for the public App Store Connect API, using a local stdio transport.
 
 | Included | Out of scope (later phases) |
 | --- | --- |
 | Local stdio transport | HTTP / OAuth transport |
 | `list_apps`, `get_app` | Numerical data from an analytics report |
-| `list_app_store_versions` | Write operations |
+| `list_app_store_versions` | Write operations other than availability |
 | `list_builds` (TestFlight) | |
 | `list_beta_groups` (TestFlight) | |
 | `list_customer_reviews` | |
@@ -23,9 +23,11 @@ A read-only MCP server for the public App Store Connect API, using a local stdio
 | `get_app_availability` (availability) | |
 | `get_in_app_purchases` (in-app purchases) | |
 | `get_analytics` (analytics report requests) | |
+| `set_app_availability` (one write: take an app out of sale, or put it back) | |
 
-The server sends only `GET` requests. The client has no methods that send `POST`,
-`PATCH`, `PUT`, or `DELETE` requests.
+Every tool reads with `GET`, except `set_app_availability`, which writes with a single
+`POST /v2/appAvailabilities`. The client has no generic request method: `createAppAvailability`
+is the only code path that can send a non-`GET` verb, so no other write can be expressed.
 
 ---
 
@@ -35,7 +37,7 @@ The server sends only `GET` requests. The client has no methods that send `POST`
 | --- | --- |
 | `src/tools.ts` | Tool inventory and authoritative list of what the server exposes |
 | `src/config.ts` | Reads and validates environment variables, including scope settings |
-| `src/appstore-client.ts` | App Store Connect client that signs ES256 JWTs and sends `GET` requests |
+| `src/appstore-client.ts` | App Store Connect client that signs ES256 JWTs, sends `GET` requests, and holds the one write path |
 | `src/scope.ts` | Checks app scope before each request |
 | `src/sales-report.ts` | Reads the sales report (gzip-compressed TSV) |
 | `src/logger.ts` | Logs to `stderr` and redacts secrets |
@@ -49,14 +51,20 @@ The server sends only `GET` requests. The client has no methods that send `POST`
 
 `src/tools.ts` defines the inventory. The test suite checks that the registered tools match the
 list **exactly**. A tool name with a write verb prefix (`create`, `update`, `delete`, `submit`, …)
-fails the test.
+must be listed in `WRITE_TOOLS`, otherwise the test fails. `WRITE_TOOLS` holds exactly one entry,
+`set_app_availability`, so a new write cannot enter the inventory by accident.
+
+Every tool carries MCP annotations. The reads declare `readOnlyHint: true`; the write declares
+`readOnlyHint: false` and `destructiveHint: true`, so an MCP host can warn the user before it
+changes the availability of an app.
 
 The server rejects unknown, missing, or out-of-range arguments before sending any network request.
 
-The inventory contains **12 read-only tools**: the original seven (`list_apps`, `get_app`,
+The inventory contains **13 tools**: **12 reads** — the original seven (`list_apps`, `get_app`,
 `list_app_store_versions`, `list_builds`, `list_beta_groups`, `list_customer_reviews`,
 `get_sales_report`) and the five covering app information, pricing, availability, in-app purchases,
-and analytics described in section 6.
+and analytics described in section 6 — plus **one write**, `set_app_availability`, described in
+section 7.
 
 `APP_SCOPED_TOOLS` lists the tools scoped to one app. It includes every tool that takes `appId`.
 The suite checks that each scoped tool declares and requires `appId`. Requiring it prevents calls
@@ -162,13 +170,29 @@ territory. Each entry includes the customer price (`customerPrice`), developer p
 
 | | |
 | --- | --- |
-| Endpoint | `GET /v1/apps/{id}/appAvailabilityV2` |
-| Parameters | `include=territoryAvailabilities`, `limit[territoryAvailabilities]` |
+| Endpoints | `GET /v1/apps/{id}/appAvailabilityV2`, then `GET /v2/appAvailabilities/{id}/territoryAvailabilities` |
+| Parameters | `include=territoryAvailabilities`, `limit[territoryAvailabilities]`, `include=territory`, `limit` |
 | Scopes | No additional scopes |
 
-The tool returns the app's availability record with an inline entry for each territory. Each entry
+The tool returns the app's availability record with an entry for each territory. Each entry
 includes whether the app is available, its release date, pre-order details (`preOrderEnabled`,
 `preOrderPublishDate`), and content statuses (`contentStatuses`).
+
+**Why two endpoints**
+
+Apple documents a **maximum of 50** for `limit[territoryAvailabilities]` on
+`GET /v1/apps/{id}/appAvailabilityV2`. Asking for more returns `400` with
+`maximum allowable limit is '50'`. The limit applies to the **included** side of the response,
+so the inline territories are paged with the `links.next` of that set.
+
+The tool therefore reads the availability record from the v1 endpoint with
+`limit[territoryAvailabilities]=50`, and then reads the territory availabilities from
+`GET /v2/appAvailabilities/{id}/territoryAvailabilities`, which accepts a `limit` of up to **200**
+and is paginated the same way. The v2 endpoint is also the one that returns the **resource id** of
+each territory availability, which the write path needs.
+
+Both endpoints are paged to exhaustion, so the result holds **every** territory of the app and
+not only the first page.
 
 **Limitations**
 
@@ -178,6 +202,8 @@ includes whether the app is available, its release date, pre-order details (`pre
   name. To look up the name, use `GET /v1/territories` separately.
 - The app can have **more than one** availability record, for example during a pre-order period.
   The tool returns a list to cover this case.
+- The page budget of the client is `maxPages` (10 by default). A territory list longer than that
+  many pages is truncated and the client logs a warning.
 
 ### `get_in_app_purchases`
 
@@ -243,7 +269,137 @@ produced (`APP_USAGE`, `APP_STORE_ENGAGEMENT`, `COMMERCE`, `FRAMEWORK_USAGE`, `P
 
 ---
 
-## 7. stdio transport
+## 7. `set_app_availability`
+
+The one write of the server. It changes whether an app is **on sale** in one territory, in
+several, or in every territory of the app.
+
+| | |
+| --- | --- |
+| Read endpoints | `GET /v1/apps/{id}/appAvailabilityV2`, `GET /v2/appAvailabilities/{id}/territoryAvailabilities` |
+| Write endpoint | `POST /v2/appAvailabilities` |
+| Body schema | `AppAvailabilityV2CreateRequest` |
+| Scope | The API key's role needs *Edit app pricing and availability* |
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `appId` | Yes | The App Store Connect app id |
+| `action` | Yes | `remove` takes the app out of sale, `restore` puts it back on sale |
+| `territories` | No | Territory codes such as `["USA","ESP"]`. Omit it to change every territory |
+| `confirm` | No | Must be exactly the boolean `true` to apply the change |
+
+**Behaviour**
+
+1. The tool **reads** the current availability of the app.
+2. It **validates** the request: the territory codes must exist in the app's own availability,
+   an empty `territories` list is rejected, and the app must be inside the configured scope.
+3. Without `confirm: true` it returns the **plan** and writes nothing. A dry run sends no
+   request body at all.
+4. With `confirm: true` it **writes** `POST /v2/appAvailabilities` and then **reads the state
+   again**, so the answer shows the state of every territory **before and after**.
+
+The tool never deletes the app and never changes the price.
+
+**The body**
+
+The request follows the `AppAvailabilityV2CreateRequest` schema of Apple:
+
+```json
+{
+  "data": {
+    "type": "appAvailabilities",
+    "attributes": { "availableInNewTerritories": false },
+    "relationships": {
+      "app": { "data": { "type": "apps", "id": "1234567890" } },
+      "territoryAvailabilities": {
+        "data": [{ "type": "territoryAvailabilities", "id": "ta1" }]
+      }
+    }
+  },
+  "included": [
+    {
+      "type": "territoryAvailabilities",
+      "id": "ta1",
+      "attributes": { "available": false },
+      "relationships": {
+        "territory": { "data": { "type": "territories", "id": "USA" } }
+      }
+    }
+  ]
+}
+```
+
+- `data.type` is `appAvailabilities`.
+- `data.attributes.availableInNewTerritories` is sent with the **current** value of the app, so
+  the request never changes it.
+- `data.relationships.territoryAvailabilities` lists the **existing** territory availability
+  resources, by id. Apple updates those resources instead of creating new ones.
+- `included` holds one `territoryAvailabilities` resource per territory, with the `available`
+  attribute and the `territory` relationship. `available: false` takes the app out of sale,
+  `available: true` puts it back on sale.
+- Only the territories that **actually change** are sent. A territory that already holds the
+  requested state produces no write.
+
+**Official references**
+
+- [POST /v2/appAvailabilities](https://developer.apple.com/documentation/appstoreconnectapi/post-v2-appavailabilities)
+  — the write. Apple titles it *Create an app pre-order*, and the body is
+  `AppAvailabilityV2CreateRequest`.
+- [GET /v1/apps/{id}/appAvailabilityV2](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-apps-_id_-appavailabilityv2)
+  — the availability record. Documents the maximum of **50** for `limit[territoryAvailabilities]`.
+- [GET /v2/appAvailabilities/{id}/territoryAvailabilities](https://developer.apple.com/documentation/appstoreconnectapi/get-v2-appavailabilities-_id_-territoryavailabilities)
+  — the territory list. Documents a maximum of **200** for `limit`.
+- [PATCH /v1/territoryAvailabilities/{id}](https://developer.apple.com/documentation/appstoreconnectapi/patch-v1-territoryavailabilities-_id_)
+  — *Modify the territory availability for an app pre-order*. It changes the release date and
+  the pre-order state of **one** territory availability. It does **not** change the `available`
+  flag, so it is not the endpoint for taking an app out of sale.
+
+**The API key role**
+
+Apple documents the permission as **Edit app pricing and availability**. The
+[Program Roles](https://developer.apple.com/support/roles/) page of Apple lists it as *Full
+access* for **Account Holder**, **Admin**, and **App Manager**. Every other role has no access.
+
+Note that this is a **different** permission from **Remove and restore apps**, which Apple
+grants only to **Account Holder** and **Admin**. Taking an app out of sale in one territory is
+an availability change, so it follows *Edit app pricing and availability*; **deleting** the app
+from the account is what *Remove and restore apps* covers, and this server never does that.
+
+The API key must also belong to the team that owns the app. A Team key reaches every app of the
+team; an Individual key only reaches the apps of the user who created it.
+
+**What was not confirmed**
+
+The Apple documentation for `POST /v2/appAvailabilities` describes the endpoint as *Create an
+app pre-order* and does not state, in words, whether the request **replaces** the whole
+availability configuration or **merges** it with the existing one. The implementation is built
+for the merge behaviour: it sends only the territories that change, always with the current
+`availableInNewTerritories`, and always with the ids of the existing territory availability
+resources. That matches the behaviour of the App Store Connect UI, where changing the
+availability of one territory leaves the others untouched. It was **not** verified against the
+live API, because doing so would change the availability of a real app.
+
+**Limitations**
+
+- The write only changes the `available` flag. It does not change the price, the release date,
+  the pre-order state, or the content statuses.
+- The tool operates on the **first** availability record of the app. An app with more than one
+  record (for example during a pre-order period) has the other records left untouched.
+- The plan and the result list only the **selected** territories. To see the whole territory
+  list, call `get_app_availability`.
+- The dry run reports the plan but does not reserve anything: the state can change between the
+  dry run and the confirmed call.
+
+**Official references for the key role**
+
+- [Apple Developer Program Roles](https://developer.apple.com/support/roles/) — the permission
+  table of App Store Connect.
+- [Creating API Keys for App Store Connect API](https://developer.apple.com/documentation/appstoreconnectapi/creating-api-keys-for-app-store-connect-api)
+  — how to assign a role to a key, and the difference between Team keys and Individual keys.
+
+---
+
+## 8. stdio transport
 
 `stdout` carries only the MCP protocol's JSON-RPC frames. All diagnostics, warnings,
 and traces go to `stderr`.
@@ -256,7 +412,7 @@ If required configuration is missing, the server writes the error to `stderr`, l
 
 ---
 
-## 8. Log security
+## 9. Log security
 
 - All diagnostics go to `stderr`. `stdout` carries only JSON-RPC.
 - The logger redacts secret values before writing. It replaces values under secret field names (`privateKey`, `authorization`, `token`, …) with a non-reversible fingerprint.
@@ -265,14 +421,14 @@ If required configuration is missing, the server writes the error to `stderr`, l
 
 ---
 
-## 9. Comparison with `ryaker/appstore-connect-mcp`
+## 10. Comparison with `ryaker/appstore-connect-mcp`
 
 [ryaker/appstore-connect-mcp](https://github.com/ryaker/appstore-connect-mcp) (MIT) remains the
 reference project in this domain. This repository is a separate implementation with its own scope.
 
 | | upstream | this repository |
 | --- | --- | --- |
-| Tools | 15, including write tools | 12, all read-only |
+| Tools | 15, including write tools | 13: 12 read, 1 write (`set_app_availability`) |
 | Transport | HTTP, stdio, and SSE, with OAuth2/Auth0 | Local stdio |
 | Packaging | npm, Docker, Vercel, Smithery, MCP Registry | npm |
 | Authentication | API key or OAuth2/Auth0 | API key (`.p8`) |
@@ -280,7 +436,7 @@ reference project in this domain. This repository is a separate implementation w
 
 What this repository improves:
 
-- **Read-only by design.** The inventory lives in `src/tools.ts`. The test suite checks that the registered tools match it exactly and that the server exposes zero write tools.
+- **One deliberate write.** The inventory lives in `src/tools.ts`. The test suite checks that the registered tools match it exactly and that the only write is the one declared in `WRITE_TOOLS`. The client exposes no generic request method, so `POST /v2/appAvailabilities` is the only write it can express.
 - **The server checks app scope before every request.**
 - **`stdout` is reserved for protocol messages.** Diagnostics and traces go to `stderr`, and the logger redacts secrets before writing.
 - **The server parses the Apple sales report directly.** It reads a gzip-compressed TSV of subtype `SUMMARY`, reports proceeds per currency, and keeps totals for each currency separate. The equivalent upstream tool remains broken on `main`. Upstream PR #5 fixes it and was still open when checked on 2026-11-17.
@@ -291,7 +447,7 @@ A possible future addition from upstream is an HTTP transport that binds to `127
 
 ---
 
-## 10. npm publishing
+## 11. npm publishing
 
 The package is published to the public npm registry as
 `@davidneyra2804/appstoreconnect-mcp`.
@@ -380,7 +536,7 @@ authorizes publishing, which keeps the workflow short.
 
 ---
 
-## 11. Troubleshooting
+## 12. Troubleshooting
 
 ### Installation
 
@@ -418,7 +574,7 @@ or GitLab CI.
 
 ---
 
-## 12. Development, testing, and CI
+## 13. Development, testing, and CI
 
 ```bash
 npm run build                 # compilar a dist/
@@ -434,7 +590,7 @@ also checks the repository for organization names.
 
 ---
 
-## 13. HTTP transport (later phase)
+## 14. HTTP transport (later phase)
 
 HTTP transport is **planned**. Its implementation must meet these requirements:
 

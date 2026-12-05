@@ -4,13 +4,14 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D18-brightgreen.svg)](https://nodejs.org/)
 
-A **read-only** MCP (Model Context Protocol) server for Apple's App Store Connect API, with
-**12 tools** that only read. The local **stdio** transport connects to **Claude Desktop**,
-**Cursor**, **Windsurf**, or any other MCP client. The server sends only `GET` requests to
-the API.
+An MCP (Model Context Protocol) server for Apple's App Store Connect API, with **13 tools**:
+**12 read** and **1 write** (`set_app_availability`, which takes an app out of sale or puts it
+back on sale). The local **stdio** transport connects to **Claude Desktop**, **Cursor**,
+**Windsurf**, or any other MCP client.
 
 📦 **npm**: [`@davidneyra2804/appstoreconnect-mcp`](https://www.npmjs.com/package/@davidneyra2804/appstoreconnect-mcp)
 🍎 **Data**: apps, App Store versions, TestFlight builds, beta groups, reviews, sales reports, app information, pricing, availability, in-app purchases, and analytics
+✏️ **Writes**: one, and only one: `set_app_availability`, which changes the availability of an app by territory. It is a dry run unless you confirm it.
 🔑 **Credentials**: App Store Connect API key (`.p8`), pasted inline as `APPLE_PRIVATE_KEY`
 📄 **License**: MIT — [LICENSE](LICENSE) and [NOTICE](NOTICE)
 
@@ -70,7 +71,7 @@ If both are set, `APPLE_PRIVATE_KEY` takes precedence.
 
 ## 🛠️ Tools
 
-All 12 tools are read-only.
+12 of the 13 tools are read-only. The one write is `set_app_availability`.
 
 | Tool | Arguments | Returns |
 | --- | --- | --- |
@@ -86,6 +87,40 @@ All 12 tools are read-only.
 | `get_app_availability` | `appId` | Availability by territory: whether the app is available, release date, pre-order details, and content statuses |
 | `get_in_app_purchases` | `appId` | In-app purchases: name, product ID, type, and status |
 | `get_analytics` | `appId` | App analytics report requests and the reports they produced |
+| `set_app_availability` | `appId`, `action` (`remove`\|`restore`), `territories` (optional), `confirm` (optional) | Takes an app out of sale or puts it back on sale, by territory. Dry run without `confirm` |
+
+---
+
+## ✏️ `set_app_availability`
+
+The one write of the server. It changes whether an app is on sale in one territory, in
+several, or in every territory of the app.
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `appId` | Yes | The App Store Connect app id |
+| `action` | Yes | `remove` takes the app out of sale, `restore` puts it back on sale |
+| `territories` | No | Territory codes such as `["USA","ESP"]`. Omit it to change every territory |
+| `confirm` | No | Must be exactly `true` to apply the change |
+
+Without `confirm: true` the call is a **dry run**: it reads the current availability and
+returns the plan, and it writes nothing. With `confirm: true` it applies the change and
+returns the state of every territory **before and after**.
+
+The tool never deletes the app and never changes the price.
+
+**API key role.** The write needs an API key whose role holds the *Edit app pricing and
+availability* permission: **Account Holder**, **Admin** or **App Manager**. A key with any
+other role gets a `403` with that message. See the
+[Program Roles](https://developer.apple.com/support/roles/) page of Apple and
+[NOTES.md](NOTES.md).
+
+**Endpoints.** The state is read with `GET /v1/apps/{id}/appAvailabilityV2` and
+`GET /v2/appAvailabilities/{id}/territoryAvailabilities`; the change is written with
+`POST /v2/appAvailabilities`. The official references are
+[POST /v2/appAvailabilities](https://developer.apple.com/documentation/appstoreconnectapi/post-v2-appavailabilities),
+[GET /v1/apps/{id}/appAvailabilityV2](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-apps-_id_-appavailabilityv2) and
+[GET /v2/appAvailabilities/{id}/territoryAvailabilities](https://developer.apple.com/documentation/appstoreconnectapi/get-v2-appavailabilities-_id_-territoryavailabilities).
 
 ---
 
@@ -97,7 +132,8 @@ All 12 tools are read-only.
 - "Which App Store versions has my app published, and what status is each one in?"
 - "In which countries is my app available, and how much does it cost in each?"
 - "What in-app purchases does my app currently have, and what status is each one in?"
-- "What is my app's age rating in each country?"
+"What is my app's age rating in each country?"
+- "Take my app out of sale in Spain and Mexico." (dry run first, then confirm)
 
 ---
 
@@ -143,7 +179,7 @@ npm test
 
 ## 🔒 Guarantees
 
-- **Read-only.** The inventory lives in `src/tools.ts`. The test suite checks that the registered tools match it exactly and that the server exposes zero write tools.
+- **One write, declared.** The inventory lives in `src/tools.ts`. The test suite checks that the registered tools match it exactly and that the only write is the one declared in `WRITE_TOOLS` (`set_app_availability`). The client has no generic request method: the only write path is a dedicated method for `POST /v2/appAvailabilities`.
 - **Scope checks precede API requests.** If you restrict the server to one app, it checks the scope before calling the API.
 - **The protocol owns `stdout`.** Diagnostics and traces go to `stderr`, and the server redacts secrets before writing logs.
 
