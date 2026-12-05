@@ -23,15 +23,14 @@ An MCP server for the public App Store Connect API, using a local stdio transpor
 | `get_app_availability` (availability) | |
 | `get_in_app_purchases` (in-app purchases) | |
 | `get_analytics` (analytics report requests) | |
-| `set_app_availability` (one write: take an app out of sale, or put it back. **Disabled by default**) | |
+| `set_app_availability` (simulation only: it takes an app out of sale, or puts it back. **It writes nothing**) | |
 
-Every tool reads with `GET`, except `set_app_availability`, which writes with a single
-`POST /v2/appAvailabilities`. The client has no generic request method: `createAppAvailability`
-is the only code path that can send a non-`GET` verb, so no other write can be expressed.
+Every tool reads with `GET`. The server has **no write path**: the client has no generic request
+method and no write method at all, so no non-`GET` verb can be expressed.
 
-That single write is **disabled by default**. It is enabled only by
-`APPSTORE_ENABLE_AVAILABILITY_WRITE=1`, because the Apple documentation does not describe how
-to take a published app out of sale through the API. See section 7.
+`set_app_availability` only **simulates** the change of the availability of an app. The real
+operation of taking a published app out of sale, or of putting it back on sale, is **pending**,
+because the Apple documentation does not describe how to do it through the API. See section 7.
 
 ---
 
@@ -41,7 +40,7 @@ to take a published app out of sale through the API. See section 7.
 | --- | --- |
 | `src/tools.ts` | Tool inventory and authoritative list of what the server exposes |
 | `src/config.ts` | Reads and validates environment variables, including scope settings |
-| `src/appstore-client.ts` | App Store Connect client that signs ES256 JWTs, sends `GET` requests, and holds the one write path |
+| `src/appstore-client.ts` | App Store Connect client that signs ES256 JWTs and sends `GET` requests. It has no write method |
 | `src/scope.ts` | Checks app scope before each request |
 | `src/sales-report.ts` | Reads the sales report (gzip-compressed TSV) |
 | `src/logger.ts` | Logs to `stderr` and redacts secrets |
@@ -55,20 +54,25 @@ to take a published app out of sale through the API. See section 7.
 
 `src/tools.ts` defines the inventory. The test suite checks that the registered tools match the
 list **exactly**. A tool name with a write verb prefix (`create`, `update`, `delete`, `submit`, …)
-must be listed in `WRITE_TOOLS`, otherwise the test fails. `WRITE_TOOLS` holds exactly one entry,
-`set_app_availability`, so a new write cannot enter the inventory by accident.
+must be listed in `WRITE_TOOLS`, otherwise the test fails. `WRITE_TOOLS` is **empty**, so a new
+write cannot enter the inventory by accident.
 
-Every tool carries MCP annotations. The reads declare `readOnlyHint: true`; the write declares
-`readOnlyHint: false` and `destructiveHint: true`, so an MCP host can warn the user before it
-changes the availability of an app.
+The only exception to the name-based check is `SIMULATION_TOOLS`, which holds
+`set_app_availability`. Its name starts with "set", but it only simulates the change: it reads the
+state and writes nothing. The exception is declared on purpose, so the check stays conservative for
+every other tool.
+
+Every tool carries MCP annotations. The reads declare `readOnlyHint: true`; the simulation declares
+`readOnlyHint: false` and `destructiveHint: true`, because the operation it describes (retirar o
+reactivar la venta de una app) is destructive, even though the tool itself writes nothing.
 
 The server rejects unknown, missing, or out-of-range arguments before sending any network request.
 
 The inventory contains **13 tools**: **12 reads** — the original seven (`list_apps`, `get_app`,
 `list_app_store_versions`, `list_builds`, `list_beta_groups`, `list_customer_reviews`,
 `get_sales_report`) and the five covering app information, pricing, availability, in-app purchases,
-and analytics described in section 6 — plus **one write**, `set_app_availability`, described in
-section 7.
+and analytics described in section 6 — plus **`set_app_availability`**, the simulation described in
+section 7. The server writes nothing to the App Store Connect API.
 
 `APP_SCOPED_TOOLS` lists the tools scoped to one app. It includes every tool that takes `appId`.
 The suite checks that each scoped tool declares and requires `appId`. Requiring it prevents calls
@@ -92,11 +96,12 @@ The server rejects `APPLE_APP_STORE_ID` at startup and tells you which variable 
 name was ambiguous because the documentation referred to the App Store ID while the tools identified
 apps by `id`. Requiring the correct variable avoids rejecting the app you intended to allow.
 
-### The write switch
+### No write switch
 
-`APPSTORE_ENABLE_AVAILABILITY_WRITE` is the only variable that is not a credential or a scope.
-It is **off by default** and it controls the single write of the server, `set_app_availability`.
-See section 7 for what it does and why it exists.
+There is **no** variable that enables a write. The previous candidate had
+`APPSTORE_ENABLE_AVAILABILITY_WRITE=1`; this candidate does not read it, and the configuration
+object has no field for it. The client has no write method at all, so no write request can leave
+the process. See section 7.
 
 ---
 
@@ -199,7 +204,7 @@ The tool therefore reads the availability record from the v1 endpoint with
 `limit[territoryAvailabilities]=50`, and then reads the territory availabilities from
 `GET /v2/appAvailabilities/{id}/territoryAvailabilities`, which accepts a `limit` of up to **200**
 and is paginated the same way. The v2 endpoint is also the one that returns the **resource id** of
-each territory availability, which the write path needs.
+each territory availability.
 
 Both endpoints are paged to exhaustion, so the result holds **every** territory of the app and
 not only the first page.
@@ -214,8 +219,8 @@ not only the first page.
   The tool returns a list to cover this case.
 - The page budget of the client is `maxPages` (10 by default). A territory list longer than that
   many pages is truncated, the client logs a warning, and the answer of the tool ends with a
-  warning that the territory list is incomplete. The write path of `set_app_availability`
-  refuses to write when the list is incomplete.
+  warning that the territory list is incomplete. The simulation of `set_app_availability`
+  is refused when the list is incomplete.
 
 ### `get_in_app_purchases`
 
@@ -283,210 +288,162 @@ produced (`APP_USAGE`, `APP_STORE_ENGAGEMENT`, `COMMERCE`, `FRAMEWORK_USAGE`, `P
 
 ## 7. `set_app_availability`
 
-The one write of the server. It changes whether an app is **on sale** in one territory, in
-several, or in every territory of the app.
+Esta herramienta **solo simula** el cambio de disponibilidad de una app. El servidor no
+escribe nada en la API de App Store Connect.
 
-**The write is disabled by default.** The tool never calls `POST /v2/appAvailabilities`,
-not even with `confirm: true`. It answers that the write is disabled, explains why, and
-shows the plan (before and after) as a **simulation**. The write is enabled only by the
-experimental environment variable `APPSTORE_ENABLE_AVAILABILITY_WRITE=1`.
+**El camino de escritura no existe en este candidato.** El cliente (`src/appstore-client.ts`)
+no tiene ningún método de escritura: solo tiene lectores `GET`, y no existe un método
+`request` genérico que acepte un verbo cualquiera, así que ninguna escritura se puede expresar.
+Por eso no sale ninguna solicitud `POST`, `PATCH` o `DELETE` hacia App Store Connect, ni
+siquiera con `"confirm": true` y aunque la variable experimental del candidato anterior esté
+presente en el entorno.
+
+La operación real de **retirar de la venta** o **reactivar la venta** de una app publicada
+queda **PENDIENTE**. El simulador existe para que se pueda revisar el plan del cambio (estado
+antes y después, territorio por territorio) antes de que exista una escritura verificada.
 
 | | |
 | --- | --- |
-| Read endpoints | `GET /v1/apps/{id}/appAvailabilityV2`, `GET /v2/appAvailabilities/{id}/territoryAvailabilities` |
-| Write endpoint | `POST /v2/appAvailabilities` |
-| Body schema | `AppAvailabilityV2CreateRequest` |
-| Scope | The API key's role needs *Edit app pricing and availability* |
-| Write switch | `APPSTORE_ENABLE_AVAILABILITY_WRITE=1` (**experimental**, off by default) |
+| Endpoints de lectura | `GET /v1/apps/{id}/appAvailabilityV2`, `GET /v2/appAvailabilities/{id}/territoryAvailabilities` |
+| Endpoint de escritura | Ninguno. La operación real está pendiente |
+| Esquema del cuerpo de escritura | `AppAvailabilityV2CreateRequest` (solo en la rama experimental, ver abajo) |
+| Alcance | El rol de la clave de API necesita *Editar precios y disponibilidad de la app* (sin confirmar) |
+| Interruptor de escritura | No existe. Ninguna variable de entorno habilita una escritura |
 
-| Argument | Required | Description |
+### Parámetros que admite la simulación
+
+| Argumento | Obligatorio | Descripción |
 | --- | --- | --- |
-| `appId` | Yes | The App Store Connect app id |
-| `action` | Yes | `remove` takes the app out of sale, `restore` puts it back on sale |
-| `territories` | No | Territory codes such as `["USA","ESP"]`. Omit it to change every territory |
-| `confirm` | No | Must be exactly the boolean `true` to apply the change |
+| `appId` | Sí | El id de la app en App Store Connect (el id opaco del recurso `apps`) |
+| `action` | Sí | `remove` simula retirar la app de la venta, `restore` simula volver a ponerla en venta |
+| `territories` | No | Códigos de territorio, por ejemplo `["USA","ESP"]`. Si se omite, se simulan todos los territorios de la app |
+| `confirm` | No | Debe ser exactamente el booleano `true` para confirmar la simulación. No habilita ninguna escritura |
 
-**Behaviour**
+**Comportamiento**
 
-1. The tool **reads** the current availability of the app.
-2. It **validates** the request: the territory codes must exist in the app's own availability,
-   an empty `territories` list is rejected, and the app must be inside the configured scope.
-3. Without `confirm: true` it returns the **plan** and writes nothing. A dry run sends no
-   request body at all.
-4. With `confirm: true` and the write switch off it returns the **simulation** of the change
-   and writes nothing.
-5. With `confirm: true` and the write switch on it **writes**
-   `POST /v2/appAvailabilities` and then **reads the state again**, so the answer shows the
-   state of every territory **before and after**.
+1. La herramienta **lee** la disponibilidad actual de la app.
+2. **Valida** la petición: los códigos de territorio deben existir en la disponibilidad de la
+   propia app, una lista `territories` vacía se rechaza, y la app debe estar dentro del
+   alcance configurado.
+3. Devuelve siempre la **simulación** del cambio: qué territorios se seleccionarían, cuáles
+   cambiarían y el estado de cada uno antes y después. No envía ningún cuerpo de petición.
+4. La respuesta indica que no se escribió nada y por qué la operación real sigue pendiente.
 
-The tool never deletes the app and never changes the price.
+La herramienta nunca elimina la app y nunca cambia el precio.
 
-### Why the write is disabled by default
+### Por qué la operación real está pendiente
 
-The Apple documentation for `POST /v2/appAvailabilities` titles the endpoint *Create an app
-pre-order* (*Create an app pre-order and set the expected app release date*). The
-documentation does **not** describe, in words:
+La documentación de Apple para `POST /v2/appAvailabilities` titula el endpoint *Create an app
+pre-order* (*Create an app pre-order and set the expected app release date*). La documentación
+**no** describe, en palabras:
 
-- how to **take a published app out of sale** through the API;
-- whether the request **replaces** the whole availability configuration or **merges** it
-  with the existing one;
-- which errors it returns, nor which API key role it needs.
+- cómo **retirar de la venta una app ya publicada** mediante la API;
+- si la petición **reemplaza** toda la configuración de disponibilidad o la **combina** con la
+  que ya existe;
+- qué errores devuelve, ni qué rol de clave de API necesita.
 
-The App Store Connect help describes *Remove App From Sale* only in the **web interface**,
-for the roles **Account Holder**, **Admin** and **App Manager**. The write of this server
-is therefore **not verified against the contract of Apple**: it exists, it is guarded and it
-is tested, but it is not proven that it does what the name of the tool says.
+Por eso la escritura no se ha integrado en este candidato. El trabajo experimental que la
+intentó se conserva, para revisión, en la rama `experimental/vyra-67-write-path` (SHA
+`d551521da5f18e3ede7a44298a5804ef1ab89d1c`), **fuera** de este candidato. Ese trabajo incluye
+el interruptor experimental `APPSTORE_ENABLE_AVAILABILITY_WRITE=1`, el método
+`createAppAvailability` y las guardas de la escritura; ninguno de ellos está aquí.
 
-For that reason the write is **off by default**, and the default answer is a simulation.
-The switch is **experimental** and it exists so that the behaviour can be observed against a
-real account before the contract is confirmed.
+### Las guardas que rechazan la simulación
 
-### The write switch
+Cada guarda impide la simulación, y cada guarda tiene una prueba que lo demuestra.
 
-The switch is the environment variable `APPSTORE_ENABLE_AVAILABILITY_WRITE`:
-
-| Value | Effect |
+| Guarda | Motivo |
 | --- | --- |
-| Not set, or empty | The write stays disabled. The tool answers with the simulation |
-| `1`, `true`, `yes` (any case) | The write is enabled, and the tool applies it with `confirm: true` |
-| Any other value (`0`, `false`, `no`, `on`, …) | The write stays disabled |
+| La app tiene **más de un registro de disponibilidad** | El alcance del cambio sería ambiguo. El código anterior tomaba `availabilities[0]` en silencio, lo que podía tocar el registro equivocado y dejar el otro intacto |
+| La **lista de territorios está incompleta** | Una lista parcial no puede decir qué territorios existen, ni probar que los territorios no tocados conservan su estado. La lista es parcial cuando se agota el presupuesto de páginas con una página todavía pendiente |
+| El código de territorio es desconocido | La app no tiene disponibilidad en ese territorio |
+| La lista `territories` está vacía | Una lista vacía se leería como *todos los territorios* |
+| La app está fuera del alcance configurado | El alcance del servidor prohíbe esa app |
+| `confirm` no es exactamente `true` | La llamada sin confirmar no se procesa. La cadena `"true"` se rechaza en la validación de argumentos |
+| `action` no es `remove` ni `restore` | Solo se admiten esas dos acciones |
 
-The value is read strictly, so a mistyped variable never enables a write that nobody
-intended. The state of the switch is written to the start-up log of the server
-(`availabilityWriteEnabled`).
+La lectura de `get_app_availability` avisa cuando la lista de territorios está incompleta, así
+que una respuesta parcial nunca se presenta como una completa.
 
-### The guards that refuse the write
+### References oficiales de Apple
 
-Every guard below prevents the `POST`, and every guard has a test that proves it.
-
-| Guard | Reason |
-| --- | --- |
-| The write switch is off | The write is not verified against the contract of Apple |
-| `confirm` is not exactly `true` | The call is a dry run. A string `"true"` is rejected by the argument validation |
-| The app has **more than one availability record** | The scope of the change would be ambiguous. The old code took `availabilities[0]` silently, which could hit the wrong record and leave the other one untouched |
-| The **territory list is incomplete** | A partial list cannot say which territories exist, and it cannot prove that the untouched territories keep their state. The list is partial when the page budget runs out with a page still pending |
-| The territory code is unknown | The app has no availability in that territory |
-| The `territories` list is empty | An empty list would be read as *every territory* |
-| The app is outside the configured scope | The scope of the server forbids that app |
-
-The read of `get_app_availability` warns when the territory list is incomplete, so a
-partial answer is never presented as a whole one.
-
-**The body**
-
-The request follows the `AppAvailabilityV2CreateRequest` schema of Apple:
-
-```json
-{
-  "data": {
-    "type": "appAvailabilities",
-    "attributes": { "availableInNewTerritories": false },
-    "relationships": {
-      "app": { "data": { "type": "apps", "id": "1234567890" } },
-      "territoryAvailabilities": {
-        "data": [{ "type": "territoryAvailabilities", "id": "ta1" }]
-      }
-    }
-  },
-  "included": [
-    {
-      "type": "territoryAvailabilities",
-      "id": "ta1",
-      "attributes": { "available": false },
-      "relationships": {
-        "territory": { "data": { "type": "territories", "id": "USA" } }
-      }
-    }
-  ]
-}
-```
-
-- `data.type` is `appAvailabilities`.
-- `data.attributes.availableInNewTerritories` is sent with the **current** value of the app, so
-  the request never changes it.
-- `data.relationships.territoryAvailabilities` lists the **existing** territory availability
-  resources, by id. Apple updates those resources instead of creating new ones.
-- `included` holds one `territoryAvailabilities` resource per territory, with the `available`
-  attribute and the `territory` relationship. `available: false` takes the app out of sale,
-  `available: true` puts it back on sale.
-- Only the territories that **actually change** are sent. A territory that already holds the
-  requested state produces no write.
-
-**Official references**
-
+- [App availability](https://developer.apple.com/documentation/appstoreconnectapi/app-availability)
+  — la página de la disponibilidad en la documentación de la API de App Store Connect.
 - [POST /v2/appAvailabilities](https://developer.apple.com/documentation/appstoreconnectapi/post-v2-appavailabilities)
-  — the write. Apple titles it *Create an app pre-order*, and the body is
-  `AppAvailabilityV2CreateRequest`.
+  — la escritura. Apple la titula *Create an app pre-order*, y el cuerpo es
+  `AppAvailabilityV2CreateRequest`. **No está integrada en este candidato.**
 - [GET /v1/apps/{id}/appAvailabilityV2](https://developer.apple.com/documentation/appstoreconnectapi/get-v1-apps-_id_-appavailabilityv2)
-  — the availability record. Documents the maximum of **50** for `limit[territoryAvailabilities]`.
+  — el registro de disponibilidad. Documenta el máximo de **50** para
+  `limit[territoryAvailabilities]`.
 - [GET /v2/appAvailabilities/{id}/territoryAvailabilities](https://developer.apple.com/documentation/appstoreconnectapi/get-v2-appavailabilities-_id_-territoryavailabilities)
-  — the territory list. Documents a maximum of **200** for `limit`.
+  — la lista de territorios. Documenta un máximo de **200** para `limit`.
 - [PATCH /v1/territoryAvailabilities/{id}](https://developer.apple.com/documentation/appstoreconnectapi/patch-v1-territoryavailabilities-_id_)
-  — *Modify the territory availability for an app pre-order*. It changes the release date and
-  the pre-order state of **one** territory availability. It does **not** change the `available`
-  flag, so it is not the endpoint for taking an app out of sale.
+  — *Modify the territory availability for an app pre-order*. Cambia la fecha de publicación y
+  el estado de reserva de **una** disponibilidad territorial. **No** cambia la marca
+  `available`, así que no es el endpoint para retirar una app de la venta.
 
-**The API key role**
+### Roles del portal frente al rol de la clave de API
 
-Apple documents the permission as **Edit app pricing and availability**. The
-[Program Roles](https://developer.apple.com/support/roles/) page of Apple lists it as *Full
-access* for **Account Holder**, **Admin**, and **App Manager**. Every other role has no access.
+Estos dos conceptos se confunden con frecuencia, y conviene separarlos:
 
-Note that this is a **different** permission from **Remove and restore apps**, which Apple
-grants only to **Account Holder** and **Admin**. Taking an app out of sale in one territory is
-an availability change, so it follows *Edit app pricing and availability*; **deleting** the app
-from the account is what *Remove and restore apps* covers, and this server never does that.
+**Los roles del portal de App Store Connect** describen qué puede hacer una persona dentro de la
+interfaz web. La ayuda de Apple describe *Remove App From Sale* únicamente en la **interfaz
+web**, para los roles **Account Holder** (titular de la cuenta), **Admin** (administrador) y
+**App Manager** (gestor de apps). Ese es un permiso del portal, y **no** dice nada sobre la
+API.
 
-The API key must also belong to the team that owns the app. A Team key reaches every app of the
-team; an Individual key only reaches the apps of the user who created it.
+**El rol de una clave de API** es un atributo distinto, que se asigna a la clave cuando se
+crea. La [página de Program Roles](https://developer.apple.com/support/roles/) de Apple lista
+*Edit app pricing and availability* con acceso completo para **Account Holder**, **Admin** y
+**App Manager**.
 
-**What was not confirmed**
+**Lo que sigue sin confirmar:** la documentación de Apple nombra el permiso *Edit app pricing
+and availability*, pero **no** nombra el rol que una clave de API necesita para una escritura de
+este tipo, ni confirma que ese permiso baste para retirar de la venta una app ya publicada.
+El permiso *Remove and restore apps*, que Apple concede solo a **Account Holder** y **Admin**,
+es un permiso **distinto**: cubre **eliminar** la app de la cuenta, no cambiar su
+disponibilidad por territorio. Este servidor nunca elimina la app.
 
-The Apple documentation for `POST /v2/appAvailabilities` describes the endpoint as *Create an
-app pre-order* and does not state, in words, whether the request **replaces** the whole
-availability configuration or **merges** it with the existing one. It does not describe how to
-take a **published** app out of sale, nor which API key role the endpoint needs. The
-implementation is built for the merge behaviour: it sends only the territories that change,
-always with the current `availableInNewTerritories`, and always with the ids of the existing
-territory availability resources. That matches the behaviour of the App Store Connect UI,
-where changing the availability of one territory leaves the others untouched. It was **not**
-verified against the live API, because doing so would change the availability of a real app.
+La clave de API debe además pertenecer al equipo que posee la app. Una clave de equipo alcanza
+todas las apps del equipo; una clave individual solo alcanza las apps de quien la creó.
 
-That is why the write is **disabled by default**. The guards, the plan and the simulation are
-tested, but the behaviour against the live API is **pending**.
+### Limitaciones
 
-**Limitations**
+- El simulador solo cambia la marca `available` en su respuesta. No cambia el precio, la fecha
+  de publicación, el estado de reserva ni los estados de contenido.
+- **No hay escritura.** La operación real de retirar o reactivar la venta de una app publicada
+  está pendiente, y no hay ninguna forma de habilitarla en este candidato.
+- La herramienta rechaza la simulación cuando la app tiene **más de un registro de
+  disponibilidad**, porque el alcance del cambio sería ambiguo.
+- La herramienta rechaza la simulación cuando la lista de territorios no se pudo leer
+  **completa**. Una lista parcial no puede decir qué territorios existen.
+- El plan muestra solo los **territorios seleccionados**. Para ver la lista completa de
+  territorios, llama a `get_app_availability`.
+- La simulación no reserva nada: el estado real puede cambiar entre la simulación y la
+  operación que se hará en la interfaz de App Store Connect.
 
-- The write only changes the `available` flag. It does not change the price, the release date,
-  the pre-order state, or the content statuses.
-- The write is **disabled by default**. It needs `APPSTORE_ENABLE_AVAILABILITY_WRITE=1`, and
-  that switch is **experimental**.
-- The tool refuses the write when the app has **more than one availability record**. The scope
-  of the change would be ambiguous, and the other records would be left untouched.
-- The tool refuses the write when the territory list could not be read **completely**. A
-  partial list cannot say which territories exist.
-- The plan and the result list only the **selected** territories. To see the whole territory
-  list, call `get_app_availability`.
-- The dry run reports the plan but does not reserve anything: the state can change between the
-  dry run and the confirmed call.
+### Qué queda pendiente
 
-**What is pending**
+- Confirmar, con Apple o contra una cuenta real, si `POST /v2/appAvailabilities` retira de la
+  venta una app ya publicada, y si reemplaza o combina la disponibilidad existente.
+- Confirmar el **rol de clave de API** que el endpoint necesita. La documentación nombra el
+  permiso *Edit app pricing and availability*, pero no nombra el rol para una escritura de este
+  tipo, ni confirma que baste para una app publicada.
+- Confirmar los errores que devuelve el endpoint, y convertirlos en mensajes precisos.
+- Una vez confirmado el contrato, la escritura puede dejar el estado experimental y pasar a
+  ser normal, y la guarda del registro de disponibilidad múltiple se puede resolver
+  dejando que quien llama elija el registro.
 
-- Confirm with Apple, or against a real account, whether `POST /v2/appAvailabilities` takes a
-  published app out of sale, and whether it replaces or merges the existing availability.
-- Confirm the API key role that the endpoint requires. The documentation names *Edit app
-  pricing and availability*, but it does not name the role for a write of this kind.
-- Confirm the errors the endpoint returns, and turn them into precise messages.
-- Once the contract is confirmed, the write can leave the experimental switch and become
-  normal, and the guard for the multiple availability record can be resolved by letting the
-  caller choose the record.
+El trabajo experimental que intenta la escritura está en la rama
+`experimental/vyra-67-write-path`, para su revisión. No está integrado en este candidato.
 
-**Official references for the key role**
+**References oficiales sobre el rol de la clave**
 
-- [Apple Developer Program Roles](https://developer.apple.com/support/roles/) — the permission
-  table of App Store Connect.
+- [Apple Developer Program Roles](https://developer.apple.com/support/roles/) — la tabla de
+  permisos de App Store Connect.
 - [Creating API Keys for App Store Connect API](https://developer.apple.com/documentation/appstoreconnectapi/creating-api-keys-for-app-store-connect-api)
-  — how to assign a role to a key, and the difference between Team keys and Individual keys.
+  — cómo asignar un rol a una clave, y la diferencia entre las claves de equipo y las
+  individuales.
 
 ---
 
@@ -519,7 +476,7 @@ reference project in this domain. This repository is a separate implementation w
 
 | | upstream | this repository |
 | --- | --- | --- |
-| Tools | 15, including write tools | 13: 12 read, 1 write (`set_app_availability`) |
+| Tools | 15, including write tools | 13: 12 read, plus `set_app_availability`, which only simulates |
 | Transport | HTTP, stdio, and SSE, with OAuth2/Auth0 | Local stdio |
 | Packaging | npm, Docker, Vercel, Smithery, MCP Registry | npm |
 | Authentication | API key or OAuth2/Auth0 | API key (`.p8`) |
@@ -527,7 +484,7 @@ reference project in this domain. This repository is a separate implementation w
 
 What this repository improves:
 
-- **One deliberate write.** The inventory lives in `src/tools.ts`. The test suite checks that the registered tools match it exactly and that the only write is the one declared in `WRITE_TOOLS`. The client exposes no generic request method, so `POST /v2/appAvailabilities` is the only write it can express.
+- **No write at all.** The inventory lives in `src/tools.ts`. The test suite checks that the registered tools match it exactly and that no registered tool writes. The client exposes no generic request method and no write method, so no non-`GET` verb can leave the process. `set_app_availability` only simulates the change of the availability of an app.
 - **The server checks app scope before every request.**
 - **`stdout` is reserved for protocol messages.** Diagnostics and traces go to `stderr`, and the logger redacts secrets before writing.
 - **The server parses the Apple sales report directly.** It reads a gzip-compressed TSV of subtype `SUMMARY`, reports proceeds per currency, and keeps totals for each currency separate. The equivalent upstream tool remains broken on `main`. Upstream PR #5 fixes it and was still open when checked on 2026-11-17.

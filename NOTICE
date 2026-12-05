@@ -77,13 +77,14 @@ handler creates a report request with a POST, which is a write that this
 server does not implement; the same information is read here with
 GET /v1/apps/{id}/analyticsReportRequests. No upstream source file was copied.
 
-A later phase added the server's single write tool, set_app_availability,
-which changes whether an app is on sale in a territory with a POST to
-/v2/appAvailabilities. The body follows the AppAvailabilityV2CreateRequest
-schema published by Apple, and the endpoints and the roles that may use it
-were verified against Apple's public App Store Connect API documentation. The
-tool is a dry run unless it is confirmed, it never deletes the app, and it
-never changes the price.
+A later phase added set_app_availability, which simulates whether an app is on
+sale in a territory. The server sends no write request at all: the real
+operation of taking a published app out of sale, or of putting it back on
+sale, stays pending, because the Apple documentation does not describe how to
+do it through the API. The simulation reads the availability, reports the plan
+for every territory, and writes nothing. The experimental work that tried the
+write is kept in the branch experimental/vyra-67-write-path, outside this
+candidate.
 
 The upstream source files were not copied. The App Store Connect API paths and
 the JSON:API response shapes used here are Apple's public interface.
