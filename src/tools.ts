@@ -2,10 +2,10 @@
  * The tool inventory.
  *
  * This module is the single source of truth for what the server exposes.
- * Every entry here is a read, with one exception: `set_app_availability`,
- * which takes an app out of sale or puts it back on sale. The runtime
- * inventory test asserts that the registered set matches this list exactly
- * and that the only write is the one declared here.
+ * Every entry here is a read. `set_app_availability` is the only tool that
+ * changes the state of an app, and it does not change it at all: it simulates
+ * the change and writes nothing. The runtime inventory test asserts that the
+ * registered set matches this list exactly and that no registered tool writes.
  */
 
 export interface ToolDefinition {
@@ -20,9 +20,10 @@ export interface ToolDefinition {
   /**
    * MCP annotations that describe the behaviour of the tool.
    *
-   * A read tool is marked `readOnlyHint`. The write tool is marked
-   * `readOnlyHint: false` and `destructiveHint: true`, so an MCP host can
-   * warn the user before it changes the availability of an app.
+   * A read tool is marked `readOnlyHint`. The simulation tool is marked
+   * `readOnlyHint: false` and `destructiveHint: true`, because the operation
+   * it describes (retirar o reactivar la venta de una app) is destructive,
+   * even though the tool itself writes nothing.
    */
   annotations?: {
     readOnlyHint?: boolean;
@@ -36,8 +37,8 @@ export interface ToolDefinition {
  * Verb prefixes that indicate a mutating operation.
  *
  * A tool whose name uses one of them is a write. The inventory test checks
- * that the only write is the one the server declares on purpose, so a new
- * write cannot enter the inventory without being declared.
+ * that no registered tool uses one of them, so a write cannot enter the
+ * inventory without being noticed.
  */
 export const WRITE_VERB_PREFIXES = [
   'create',
@@ -61,11 +62,11 @@ export const WRITE_VERB_PREFIXES = [
 /**
  * The tools that write to the App Store Connect API.
  *
- * Every entry here is a deliberate, reviewed decision. The inventory test
- * compares this list with the tools that carry a write annotation, so the
- * two can never drift apart.
+ * The set is **empty**: this server does not write anything. The tool
+ * `set_app_availability` simulates a change of availability and writes
+ * nothing, so it does not belong in this set.
  */
-export const WRITE_TOOLS = new Set(['set_app_availability']);
+export const WRITE_TOOLS = new Set<string>();
 
 /** Tools that require an `appId` argument. */
 export const APP_SCOPED_TOOLS = new Set([
@@ -391,46 +392,44 @@ export const TOOLS: ToolDefinition[] = [
   {
     name: 'set_app_availability',
     description:
-      'Take an app out of sale or put it back on sale, in one territory, in several territories, ' +
-      'or in every territory. ' +
-      'The write is DISABLED by default: the server never calls the API, not even with ' +
-      '"confirm": true, because the Apple documentation does not describe how to take a ' +
-      'published app out of sale through the API. The answer states that the write is disabled ' +
-      'and shows the plan (before and after) as a simulation. ' +
-      'Without "confirm": true the call is a dry run: it reads the current availability, reports ' +
-      'the plan and the territories that would change, and writes nothing. ' +
-      'With "confirm": true and the experimental flag APPSTORE_ENABLE_AVAILABILITY_WRITE=1 in the ' +
-      'server environment it applies the change and returns the state of every territory before ' +
-      'and after. ' +
-      'The write is refused when the app has more than one availability record or when the ' +
-      'territory list could not be read completely. ' +
-      'Never deletes the app and never changes the price.',
+      'Simula retirar de la venta una app o reactivarla, en un territorio, en varios territorios o ' +
+      'en todos los territorios. ' +
+      'La herramienta SOLO SIMULA: nunca escribe nada. En este candidato no existe ningún camino ' +
+      'de escritura, así que no sale ninguna solicitud de escritura hacia App Store Connect, ni ' +
+      'siquiera con "confirm": true. ' +
+      'La respuesta indica que no se escribió nada y muestra el plan (estado antes y después) como ' +
+      'simulación. ' +
+      'La operación real de retirar o reactivar la venta de una app publicada queda PENDIENTE: la ' +
+      'documentación de Apple no describe cómo hacerla mediante la API. ' +
+      'El simulador se rechaza cuando la app tiene más de un registro de disponibilidad o cuando la ' +
+      'lista de territorios no se pudo leer completa. ' +
+      'Nunca elimina la app y nunca cambia el precio.',
     inputSchema: {
       type: 'object',
       properties: {
         appId: {
           type: 'string',
           description:
-            'The App Store Connect app id: the opaque id of the apps resource, as listed by list_apps under "App id". It is not the customer-facing App Store ID.',
+            'El id de la app en App Store Connect: el id opaco del recurso apps, como lo muestra list_apps en "App id". No es el App Store ID que ve el cliente.',
           minLength: 1,
         },
         action: {
           type: 'string',
           description:
-            'What to do: "remove" takes the app out of sale in the chosen territories, "restore" puts it back on sale in them.',
+            'Qué simular: "remove" retira la app de la venta en los territorios elegidos, "restore" la vuelve a poner en venta.',
           enum: ['remove', 'restore'],
         },
         territories: {
           type: 'array',
           description:
-            'The territory codes to change, for example ["USA","ESP"]. Omit it to change every territory of the app. ' +
-            'A territory code is the App Store Connect territory id, such as USA, ESP, MEX or JPN.',
+            'Los códigos de territorio que se simularán, por ejemplo ["USA","ESP"]. Omite el argumento para simular todos los territorios de la app. ' +
+            'Un código de territorio es el id de territorio de App Store Connect, como USA, ESP, MEX o JPN.',
           items: { type: 'string', minLength: 2 },
         },
         confirm: {
           type: 'boolean',
           description:
-            'Must be exactly true to apply the change. Without it the call only returns the plan and writes nothing.',
+            'Debe ser exactamente true para confirmar la simulación. La confirmación no habilita ninguna escritura: la operación sigue siendo una simulación.',
         },
       },
       required: ['appId', 'action'],
@@ -449,12 +448,27 @@ export const TOOLS: ToolDefinition[] = [
 export const TOOL_NAMES: string[] = TOOLS.map((tool) => tool.name);
 
 /**
+ * The tools whose name looks like a mutation but that do not mutate.
+ *
+ * `set_app_availability` starts with "set", but it only simulates the change
+ * of the availability of an app: it reads the state and writes nothing. The
+ * exception is listed here on purpose, so the name-based check stays
+ * conservative: every other tool whose name starts with a mutation verb is
+ * still reported as a write.
+ */
+export const SIMULATION_TOOLS = new Set(['set_app_availability']);
+
+/**
  * True when the name looks like a mutating operation.
  *
  * The check is deliberately name-based: a tool that writes is excluded by
- * construction, so a write capability can never enter the inventory.
+ * construction, so a write capability can never enter the inventory. The only
+ * exception is a tool that is declared as a simulation, which writes nothing
+ * even though its name looks like a mutation.
  */
 export function isWriteToolName(name: string): boolean {
+  if (SIMULATION_TOOLS.has(name)) return false;
+
   const normalized = name.toLowerCase();
   return WRITE_VERB_PREFIXES.some((prefix) => normalized.startsWith(prefix));
 }

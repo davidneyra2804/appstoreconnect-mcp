@@ -56,7 +56,6 @@ async function main(): Promise<void> {
     bundleScoped: Boolean(config.bundleId),
     appIdScoped: Boolean(config.appId),
     appStoreSkuScoped: Boolean(config.appStoreSku),
-    availabilityWriteEnabled: Boolean(config.availabilityWriteEnabled),
   });
 
   const server = createMcpServer(config, { logger });

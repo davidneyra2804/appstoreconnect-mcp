@@ -39,19 +39,6 @@ export interface AppStoreConfig {
    * Apple rejects the sales report request when the wrong value is sent.
    */
   vendorNumber?: string;
-  /**
-   * Optional: enable the real write of `set_app_availability`.
-   *
-   * The write is **disabled by default**. The Apple documentation does not
-   * describe how to take a published app out of sale through the API, nor
-   * whether `POST /v2/appAvailabilities` replaces or merges the existing
-   * availability, so the write stays off until that contract is confirmed.
-   *
-   * The flag is set with `APPSTORE_ENABLE_AVAILABILITY_WRITE=1` and it is
-   * **experimental**: it enables a call that was not verified against the
-   * live App Store Connect API.
-   */
-  availabilityWriteEnabled?: boolean;
 }
 
 export class ConfigError extends Error {
@@ -107,8 +94,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppStoreConfig
 
   if (missing.length > 0) {
     throw new ConfigError(
-      `Missing required environment variable(s): ${missing.join(', ')}. ` +
-        'The server needs a key to call the App Store Connect API.',
+      `Falta(n) la(s) variable(s) de entorno obligatoria(s): ${missing.join(', ')}. ` +
+        'El servidor necesita una clave para llamar a la API de App Store Connect.',
     );
   }
 
@@ -116,7 +103,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppStoreConfig
   const appId = (env.APPLE_APP_ID ?? '').trim();
   const appStoreSku = (env.APPLE_APP_STORE_SKU ?? '').trim();
   const vendorNumber = (env.APPLE_VENDOR_NUMBER ?? '').trim();
-  const availabilityWriteEnabled = resolveAvailabilityWriteEnabled(env);
 
   // `APPLE_APP_STORE_ID` was ambiguous: it was documented as the customer-facing
   // App Store ID (Apple's `sku`) but the tools address apps by the App Store
@@ -139,26 +125,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppStoreConfig
     ...(appId ? { appId } : {}),
     ...(appStoreSku ? { appStoreSku } : {}),
     ...(vendorNumber ? { vendorNumber } : {}),
-    ...(availabilityWriteEnabled ? { availabilityWriteEnabled: true } : {}),
   };
-}
-
-/**
- * Read the flag that enables the real write of `set_app_availability`.
- *
- * The write is **off by default**. It is enabled only by
- * `APPSTORE_ENABLE_AVAILABILITY_WRITE=1`, because the Apple documentation
- * does not describe how to take a published app out of sale through the API.
- *
- * The value is read strictly: only `1`, `true` and `yes` (any case) turn the
- * write on. Every other value, including an empty one, leaves it off, so a
- * mistyped variable never enables a write that nobody intended.
- */
-export function resolveAvailabilityWriteEnabled(
-  env: NodeJS.ProcessEnv = process.env,
-): boolean {
-  const raw = (env.APPSTORE_ENABLE_AVAILABILITY_WRITE ?? '').trim().toLowerCase();
-  return raw === '1' || raw === 'true' || raw === 'yes';
 }
 
 /**

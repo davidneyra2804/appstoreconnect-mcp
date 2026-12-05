@@ -1,10 +1,16 @@
 /**
  * App Store Connect API client.
  *
- * The client issues HTTP GET requests for every read. It has exactly one
- * write path: `createAppAvailability`, a dedicated method for
- * `POST /v2/appAvailabilities`. There is deliberately no generic `request`
- * method that accepts an arbitrary verb, so no other write can be expressed.
+ * The client issues HTTP GET requests only. There is no code path that
+ * performs a POST, PATCH, PUT or DELETE against the App Store Connect API.
+ * There is deliberately no generic `request` method that accepts an arbitrary
+ * verb, so no write can be expressed at all.
+ *
+ * The change of the availability of an app (removing it from sale or putting
+ * it back on sale) is **pending**: the Apple documentation does not describe
+ * how to take a published app out of sale through the API. The server only
+ * simulates that change. The experimental work that tried the write is kept
+ * in the branch `experimental/vyra-67-write-path`, outside this candidate.
  */
 
 import jwt from 'jsonwebtoken';
@@ -226,36 +232,12 @@ export interface AppAvailabilityRead {
 }
 
 /**
- * The action a `set_app_availability` call performs.
+ * The action a `set_app_availability` call simulates.
  *
  * `remove` takes the app out of sale in the chosen territories.
  * `restore` puts it back on sale.
  */
 export type AppAvailabilityAction = 'remove' | 'restore';
-
-/** The body of a `POST /v2/appAvailabilities` request. */
-export interface AppAvailabilityCreateRequest {
-  data: {
-    type: 'appAvailabilities';
-    attributes: {
-      availableInNewTerritories: boolean;
-    };
-    relationships: {
-      app: { data: { type: 'apps'; id: string } };
-      territoryAvailabilities: {
-        data: { type: 'territoryAvailabilities'; id: string }[];
-      };
-    };
-  };
-  included: {
-    type: 'territoryAvailabilities';
-    id?: string;
-    attributes: { available: boolean };
-    relationships: {
-      territory: { data: { type: 'territories'; id: string } };
-    };
-  }[];
-}
 
 /** One in-app purchase or one auto-renewable subscription of the app. */
 export interface InAppPurchaseSummary {
@@ -741,46 +723,6 @@ export class AppStoreConnectClient {
     });
 
     return { territories, complete };
-  }
-
-  /**
-   * Create an app availability record for an app.
-   *
-   * `POST /v2/appAvailabilities`. The body follows the
-   * `AppAvailabilityV2CreateRequest` schema of Apple: a `data` object with
-   * the `availableInNewTerritories` attribute and the `app` and
-   * `territoryAvailabilities` relationships, plus an `included` array with one
-   * `territoryAvailabilities` resource per territory.
-   *
-   * This is the only write of the client. The method takes a fully built
-   * body, so the caller decides which territories change and to what value;
-   * the client does not interpret a policy of its own.
-   */
-  async createAppAvailability(body: AppAvailabilityCreateRequest): Promise<void> {
-    const url = `${this.baseUrl}/v2/appAvailabilities`;
-    const token = this.buildToken();
-
-    this.logger.debug('POST request', {
-      url,
-      territories: body.included.map((item) => item.relationships.territory.data.id),
-      available: body.included.map((item) => item.attributes.available),
-    });
-
-    const response = await this.fetchImpl(url, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(body),
-    });
-
-    if (!response.ok) {
-      const error = await parseErrorResponse(response);
-      this.logger.warn('API request failed', { url, status: error.status, code: error.code });
-      throw new AppStoreApiException(error);
-    }
   }
 
   /**
