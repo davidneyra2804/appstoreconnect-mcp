@@ -1,9 +1,11 @@
 /**
- * The read-only tool inventory.
+ * The tool inventory.
  *
  * This module is the single source of truth for what the server exposes.
- * Every entry here is a read. No write tool is defined, and the runtime
- * inventory test asserts that the registered set matches this list exactly.
+ * Every entry here is a read, with one exception: `set_app_availability`,
+ * which takes an app out of sale or puts it back on sale. The runtime
+ * inventory test asserts that the registered set matches this list exactly
+ * and that the only write is the one declared here.
  */
 
 export interface ToolDefinition {
@@ -15,11 +17,27 @@ export interface ToolDefinition {
     required?: string[];
     additionalProperties: false;
   };
+  /**
+   * MCP annotations that describe the behaviour of the tool.
+   *
+   * A read tool is marked `readOnlyHint`. The write tool is marked
+   * `readOnlyHint: false` and `destructiveHint: true`, so an MCP host can
+   * warn the user before it changes the availability of an app.
+   */
+  annotations?: {
+    readOnlyHint?: boolean;
+    destructiveHint?: boolean;
+    idempotentHint?: boolean;
+    openWorldHint?: boolean;
+  };
 }
 
 /**
- * Verb prefixes that indicate a mutating operation. The inventory test
- * fails if any registered tool name uses one of them.
+ * Verb prefixes that indicate a mutating operation.
+ *
+ * A tool whose name uses one of them is a write. The inventory test checks
+ * that the only write is the one the server declares on purpose, so a new
+ * write cannot enter the inventory without being declared.
  */
 export const WRITE_VERB_PREFIXES = [
   'create',
@@ -40,6 +58,15 @@ export const WRITE_VERB_PREFIXES = [
   'rotate',
 ];
 
+/**
+ * The tools that write to the App Store Connect API.
+ *
+ * Every entry here is a deliberate, reviewed decision. The inventory test
+ * compares this list with the tools that carry a write annotation, so the
+ * two can never drift apart.
+ */
+export const WRITE_TOOLS = new Set(['set_app_availability']);
+
 /** Tools that require an `appId` argument. */
 export const APP_SCOPED_TOOLS = new Set([
   'get_app',
@@ -53,6 +80,7 @@ export const APP_SCOPED_TOOLS = new Set([
   'get_app_availability',
   'get_in_app_purchases',
   'get_analytics',
+  'set_app_availability',
 ]);
 
 /** Maximum number of reviews a single call may return. */
@@ -60,6 +88,14 @@ export const MAX_REVIEW_LIMIT = 200;
 
 /** Default number of reviews returned when the caller does not specify one. */
 export const DEFAULT_REVIEW_LIMIT = 50;
+
+/**
+ * The actions `set_app_availability` accepts.
+ *
+ * `remove` takes the app out of sale in the chosen territories.
+ * `restore` puts the app back on sale in them.
+ */
+export const AVAILABILITY_ACTIONS = ['remove', 'restore'] as const;
 
 export const TOOLS: ToolDefinition[] = [
   {
@@ -71,6 +107,10 @@ export const TOOLS: ToolDefinition[] = [
       type: 'object',
       properties: {},
       additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: true,
+      openWorldHint: true,
     },
   },
   {
@@ -91,6 +131,10 @@ export const TOOLS: ToolDefinition[] = [
       required: ['appId'],
       additionalProperties: false,
     },
+    annotations: {
+      readOnlyHint: true,
+      openWorldHint: true,
+    },
   },
   {
     name: 'list_app_store_versions',
@@ -109,6 +153,10 @@ export const TOOLS: ToolDefinition[] = [
       },
       required: ['appId'],
       additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: true,
+      openWorldHint: true,
     },
   },
   {
@@ -129,6 +177,10 @@ export const TOOLS: ToolDefinition[] = [
       required: ['appId'],
       additionalProperties: false,
     },
+    annotations: {
+      readOnlyHint: true,
+      openWorldHint: true,
+    },
   },
   {
     name: 'list_beta_groups',
@@ -147,6 +199,10 @@ export const TOOLS: ToolDefinition[] = [
       },
       required: ['appId'],
       additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: true,
+      openWorldHint: true,
     },
   },
   {
@@ -172,6 +228,10 @@ export const TOOLS: ToolDefinition[] = [
       },
       required: ['appId'],
       additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: true,
+      openWorldHint: true,
     },
   },
   {
@@ -201,6 +261,10 @@ export const TOOLS: ToolDefinition[] = [
       required: ['appId'],
       additionalProperties: false,
     },
+    annotations: {
+      readOnlyHint: true,
+      openWorldHint: true,
+    },
   },
   {
     name: 'get_app_info_details',
@@ -222,6 +286,10 @@ export const TOOLS: ToolDefinition[] = [
       required: ['appId'],
       additionalProperties: false,
     },
+    annotations: {
+      readOnlyHint: true,
+      openWorldHint: true,
+    },
   },
   {
     name: 'get_app_pricing',
@@ -241,6 +309,10 @@ export const TOOLS: ToolDefinition[] = [
       },
       required: ['appId'],
       additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: true,
+      openWorldHint: true,
     },
   },
   {
@@ -262,6 +334,10 @@ export const TOOLS: ToolDefinition[] = [
       required: ['appId'],
       additionalProperties: false,
     },
+    annotations: {
+      readOnlyHint: true,
+      openWorldHint: true,
+    },
   },
   {
     name: 'get_in_app_purchases',
@@ -281,6 +357,10 @@ export const TOOLS: ToolDefinition[] = [
       },
       required: ['appId'],
       additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: true,
+      openWorldHint: true,
     },
   },
   {
@@ -302,6 +382,58 @@ export const TOOLS: ToolDefinition[] = [
       },
       required: ['appId'],
       additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: true,
+      openWorldHint: true,
+    },
+  },
+  {
+    name: 'set_app_availability',
+    description:
+      'Take an app out of sale or put it back on sale, in one territory, in several territories, ' +
+      'or in every territory. Writes to App Store Connect. ' +
+      'Without "confirm": true the call is a dry run: it reads the current availability, reports ' +
+      'the plan and the territories that would change, and writes nothing. ' +
+      'With "confirm": true it applies the change and returns the state of every territory before ' +
+      'and after. ' +
+      'Never deletes the app and never changes the price.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        appId: {
+          type: 'string',
+          description:
+            'The App Store Connect app id: the opaque id of the apps resource, as listed by list_apps under "App id". It is not the customer-facing App Store ID.',
+          minLength: 1,
+        },
+        action: {
+          type: 'string',
+          description:
+            'What to do: "remove" takes the app out of sale in the chosen territories, "restore" puts it back on sale in them.',
+          enum: ['remove', 'restore'],
+        },
+        territories: {
+          type: 'array',
+          description:
+            'The territory codes to change, for example ["USA","ESP"]. Omit it to change every territory of the app. ' +
+            'A territory code is the App Store Connect territory id, such as USA, ESP, MEX or JPN.',
+          items: { type: 'string', minLength: 2 },
+        },
+        confirm: {
+          type: 'boolean',
+          description:
+            'Must be exactly true to apply the change. Without it the call only returns the plan and writes nothing.',
+        },
+      },
+      required: ['appId', 'action'],
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: true,
     },
   },
 ];

@@ -1,10 +1,11 @@
 /**
  * MCP server factory.
  *
- * Registers the read-only tool inventory and dispatches tool calls to the
- * App Store Connect client. Every tool in the registry comes from `TOOLS`
- * in `tools.ts`; the runtime inventory test proves that the registered set is
- * exactly that list and that no write tool is present.
+ * Registers the tool inventory and dispatches tool calls to the App Store
+ * Connect client. Every tool in the registry comes from `TOOLS` in
+ * `tools.ts`; the runtime inventory test proves that the registered set is
+ * exactly that list and that the only write is the one declared in
+ * `WRITE_TOOLS`.
  */
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -17,6 +18,7 @@ import {
   AppStoreApiException,
   AppStoreConnectClient,
   ToolInputError,
+  type AppAvailabilityCreateRequest,
   type ClientOptions,
 } from './appstore-client.js';
 import type { AppStoreConfig } from './config.js';
@@ -24,6 +26,7 @@ import { Logger } from './logger.js';
 import { checkAppScope, requiresAppScope, validateToolArguments } from './scope.js';
 import { formatProceeds } from './sales-report.js';
 import {
+  AVAILABILITY_ACTIONS,
   DEFAULT_REVIEW_LIMIT,
   MAX_REVIEW_LIMIT,
   TOOLS,
@@ -63,7 +66,7 @@ export interface ServerOptions extends ClientOptions {
 }
 
 /**
- * Build the MCP server with the read-only tool inventory.
+ * Build the MCP server with the tool inventory.
  */
 export function createMcpServer(
   config: AppStoreConfig,
@@ -84,6 +87,7 @@ export function createMcpServer(
         name: tool.name,
         description: tool.description,
         inputSchema: tool.inputSchema,
+        ...(tool.annotations ? { annotations: tool.annotations } : {}),
       })),
     };
   });
@@ -125,7 +129,10 @@ export function createMcpServer(
           content: [
             {
               type: 'text',
-              text: `App Store Connect API error ${error.status}: ${error.detail}`,
+              text:
+                error.status === 403
+                  ? formatForbiddenError(name, error.detail)
+                  : `App Store Connect API error ${error.status}: ${error.detail}`,
             },
           ],
           isError: true,
@@ -155,6 +162,11 @@ export function createMcpServer(
  * argument never produces a network call.
  */
 function validateToolRangeArguments(toolName: string, args: Record<string, unknown>): void {
+  if (toolName === 'set_app_availability') {
+    validateAvailabilityArguments(args);
+    return;
+  }
+
   if (toolName === 'list_customer_reviews') {
     const limit = args.limit;
     if (limit === undefined || limit === null) return;
@@ -203,6 +215,59 @@ function validateToolRangeArguments(toolName: string, args: Record<string, unkno
 /** Format a date as `YYYY-MM-DD` in UTC. */
 function formatDate(date: Date): string {
   return date.toISOString().slice(0, 10);
+}
+
+/**
+ * Validate the arguments of `set_app_availability`.
+ *
+ * The action must be one of the two the tool supports, and `confirm` must be
+ * the boolean `true` when it is present. A string "true" is rejected, because
+ * a caller that sends the wrong type must not be read as a confirmation.
+ */
+function validateAvailabilityArguments(args: Record<string, unknown>): void {
+  const action = args.action;
+
+  if (typeof action !== 'string' || !AVAILABILITY_ACTIONS.includes(action as 'remove')) {
+    throw new ToolInputError(
+      `Argument "action" of tool "set_app_availability" must be one of: ${AVAILABILITY_ACTIONS.join(', ')}.`,
+    );
+  }
+
+  const confirm = args.confirm;
+  if (confirm !== undefined && confirm !== null && typeof confirm !== 'boolean') {
+    throw new ToolInputError(
+      'Argument "confirm" of tool "set_app_availability" must be the boolean true to apply a change. ' +
+        'Without it the call is a dry run.',
+    );
+  }
+
+  const territories = args.territories;
+  if (territories !== undefined && territories !== null && !Array.isArray(territories)) {
+    throw new ToolInputError(
+      'Argument "territories" of tool "set_app_availability" must be an array of territory codes.',
+    );
+  }
+}
+
+/**
+ * Explain a 403 from App Store Connect.
+ *
+ * A 403 on a write means the API key does not hold the role that the
+ * operation needs. Apple documents the permission as "Edit app pricing and
+ * availability", which the Account Holder, Admin and App Manager roles have.
+ * The message names the permission, so the operator knows which role to
+ * assign without reading the source.
+ */
+function formatForbiddenError(toolName: string, detail: string): string {
+  const permission =
+    toolName === 'set_app_availability'
+      ? 'The App Store Connect API key does not have the "Edit app pricing and availability" permission, ' +
+        'which the Account Holder, Admin and App Manager roles hold. ' +
+        'Check the role of the key in Users and Access > Integrations > App Store Connect API.'
+      : 'The App Store Connect API key does not have permission for this operation. ' +
+        'Check the role of the key in Users and Access > Integrations > App Store Connect API.';
+
+  return `App Store Connect API error 403: ${detail || 'Forbidden'}\n${permission}`;
 }
 
 /**
@@ -544,7 +609,271 @@ async function dispatch(
       return `${requests.length} analytics report request(s) for app ${appId}:\n\n${blocks.join('\n\n')}`;
     }
 
+    case 'set_app_availability': {
+      const appId = String(args.appId);
+      const action = String(args.action);
+      const confirm = args.confirm === true;
+      const requestedTerritories = parseTerritoryList(args.territories);
+
+      const availabilities = await client.getAppAvailability(appId);
+      if (availabilities.length === 0) {
+        return `No availability found for app ${appId}. Nothing to change.`;
+      }
+
+      const availability = availabilities[0];
+      const currentTerritories = availability.territories;
+
+      if (currentTerritories.length === 0) {
+        return `App ${appId} has no territory availability. Nothing to change.`;
+      }
+
+      const knownTerritories = new Map<string, (typeof currentTerritories)[number]>();
+      for (const territory of currentTerritories) {
+        if (territory.territory) knownTerritories.set(territory.territory, territory);
+      }
+
+      // An empty list is rejected: it would be read as "every territory", and
+      // a caller that passes an empty list by mistake would change much more
+      // than it intended.
+      if (Array.isArray(args.territories) && requestedTerritories.length === 0) {
+        throw new ToolInputError(
+          'Argument "territories" of tool "set_app_availability" must not be empty. ' +
+            'Omit the argument to change every territory.',
+        );
+      }
+
+      const unknownTerritories = requestedTerritories.filter(
+        (territory) => !knownTerritories.has(territory),
+      );
+
+      if (unknownTerritories.length > 0) {
+        throw new ToolInputError(
+          `Unknown territory code(s): ${unknownTerritories.join(', ')}. ` +
+            `The app ${appId} has no availability in: ${unknownTerritories.join(', ')}. ` +
+            `Known territories: ${[...knownTerritories.keys()].sort().join(', ')}.`,
+        );
+      }
+
+      // No territory list means every territory of the app.
+      const targets = requestedTerritories.length > 0
+        ? requestedTerritories
+        : [...knownTerritories.keys()].sort();
+
+      const available = action === 'restore';
+
+      const changes = targets
+        .map((territory) => {
+          const current = knownTerritories.get(territory);
+          return {
+            territory,
+            id: current?.id ?? '',
+            before: current?.available ?? false,
+            after: available,
+            changed: (current?.available ?? false) !== available,
+          };
+        })
+        .sort((a, b) => a.territory.localeCompare(b.territory));
+
+      const changed = changes.filter((change) => change.changed);
+
+      if (!confirm) {
+        return renderAvailabilityPlan(appId, action, changes, changed, targets.length);
+      }
+
+      if (changed.length === 0) {
+        const lines = changes.map(
+          (change) => `  • ${change.territory}: already ${available ? 'available' : 'not available'}`,
+        );
+        return (
+          `No change needed for app ${appId}: every selected territory is already ` +
+          `${available ? 'available' : 'not available'}.\n` +
+          `Nothing was written.\n\n${lines.join('\n')}`
+        );
+      }
+
+      await client.createAppAvailability(buildAvailabilityRequest(
+        appId,
+        availability.id,
+        changed,
+        available,
+        availability.availableInNewTerritories,
+      ));
+
+      logger.info('Availability changed', {
+        tool: 'set_app_availability',
+        appId,
+        action,
+        territories: changed.map((change) => change.territory),
+      });
+
+      // Read the state again, so the answer shows what Apple actually stored.
+      const after = await client.getAppAvailability(appId);
+      const afterTerritories = new Map<string, boolean>();
+      for (const record of after) {
+        for (const territory of record.territories) {
+          if (territory.territory) afterTerritories.set(territory.territory, territory.available);
+        }
+      }
+
+      return renderAvailabilityResult(appId, action, changes, changed, afterTerritories);
+    }
+
     default:
       throw new ToolInputError(`Unknown tool: ${name}`);
   }
+}
+
+/**
+ * Read the `territories` argument of a tool call.
+ *
+ * The list is normalised to upper case, because Apple uses upper case
+ * territory codes ("USA", "ESP") and a caller that writes "usa" means the
+ * same territory.
+ */
+function parseTerritoryList(value: unknown): string[] {
+  if (value === undefined || value === null) return [];
+
+  if (!Array.isArray(value)) {
+    throw new ToolInputError(
+      'Argument "territories" of tool "set_app_availability" must be an array of territory codes.',
+    );
+  }
+
+  const codes: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string' || item.trim().length === 0) {
+      throw new ToolInputError(
+        'Argument "territories" of tool "set_app_availability" must contain only territory codes as strings.',
+      );
+    }
+    const code = item.trim().toUpperCase();
+    if (!codes.includes(code)) codes.push(code);
+  }
+
+  return codes;
+}
+
+/**
+ * Build the body of the `POST /v2/appAvailabilities` request.
+ *
+ * The body follows the `AppAvailabilityV2CreateRequest` schema of Apple:
+ *
+ * - `data.type` is `appAvailabilities`.
+ * - `data.attributes.availableInNewTerritories` says whether the app becomes
+ *   available in the territories that are not in the list. The value is
+ *   unchanged from the current state, so the request never alters it.
+ * - `data.relationships.app` points at the app.
+ * - `data.relationships.territoryAvailabilities` lists the territory
+ *   availabilities that are linked to the app availability. Each one carries
+ *   the id of the existing `territoryAvailabilities` resource, so Apple
+ *   updates that resource instead of creating a new one.
+ * - `included` holds one `territoryAvailabilities` resource per territory, with
+ *   the `available` attribute and the `territory` relationship.
+ */
+function buildAvailabilityRequest(
+  appId: string,
+  availabilityId: string,
+  changes: { territory: string; id: string }[],
+  available: boolean,
+  availableInNewTerritories: boolean,
+): AppAvailabilityCreateRequest {
+  return {
+    data: {
+      type: 'appAvailabilities',
+      attributes: {
+        availableInNewTerritories,
+      },
+      relationships: {
+        app: { data: { type: 'apps', id: appId } },
+        territoryAvailabilities: {
+          data: changes.map((change) => ({
+            type: 'territoryAvailabilities' as const,
+            id: change.id,
+          })),
+        },
+      },
+    },
+    included: changes.map((change) => ({
+      type: 'territoryAvailabilities' as const,
+      ...(change.id ? { id: change.id } : {}),
+      attributes: { available },
+      relationships: {
+        territory: { data: { type: 'territories' as const, id: change.territory } },
+      },
+    })),
+  };
+}
+
+/** Render the dry-run plan of a `set_app_availability` call. */
+function renderAvailabilityPlan(
+  appId: string,
+  action: string,
+  changes: { territory: string; before: boolean; after: boolean; changed: boolean }[],
+  changed: { territory: string }[],
+  targetCount: number,
+): string {
+  const verb = action === 'remove' ? 'remove from sale' : 'restore to sale';
+
+  const lines = [
+    `DRY RUN: no request was written for app ${appId}.`,
+    `Action: ${action} (${verb}).`,
+    `Territories selected: ${targetCount}.`,
+    `Territories that would change: ${changed.length}.`,
+  ];
+
+  if (changed.length === 0) {
+    lines.push('No territory would change: they already hold the requested state.');
+  } else {
+    for (const change of changes) {
+      const state = change.changed
+        ? `${change.before ? 'available' : 'not available'} → ${change.after ? 'available' : 'not available'}`
+        : `already ${change.after ? 'available' : 'not available'}`;
+      lines.push(`  • ${change.territory}: ${state}`);
+    }
+  }
+
+  lines.push(
+    'Call the tool again with "confirm": true to apply the change.',
+  );
+
+  return lines.join('\n');
+}
+
+/** Render the result of an applied `set_app_availability` call. */
+function renderAvailabilityResult(
+  appId: string,
+  action: string,
+  changes: { territory: string; before: boolean; after: boolean; changed: boolean }[],
+  changed: { territory: string }[],
+  afterTerritories: Map<string, boolean>,
+): string {
+  const verb = action === 'remove' ? 'removed from sale' : 'restored to sale';
+
+  const lines = [
+    `App ${appId}: ${changed.length} territory/territories ${verb}.`,
+    '',
+    'Before and after, per territory:',
+  ];
+
+  for (const change of changes) {
+    const observed = afterTerritories.get(change.territory);
+    const after = observed === undefined ? change.after : observed;
+    const beforeText = change.before ? 'available' : 'not available';
+    const afterText = after ? 'available' : 'not available';
+    const mark = change.changed ? 'changed' : 'unchanged';
+    lines.push(`  • ${change.territory}: ${beforeText} → ${afterText} (${mark})`);
+  }
+
+  const notObserved = changes.filter(
+    (change) => !afterTerritories.has(change.territory),
+  );
+  if (notObserved.length > 0) {
+    lines.push(
+      `Note: App Store Connect did not report the state of: ${notObserved
+        .map((change) => change.territory)
+        .join(', ')}.`,
+    );
+  }
+
+  return lines.join('\n');
 }

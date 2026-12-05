@@ -1,8 +1,10 @@
 /**
- * Read-only App Store Connect API client.
+ * App Store Connect API client.
  *
- * The client can only issue HTTP GET requests. There is no code path that
- * performs a POST, PATCH, PUT or DELETE against the App Store Connect API.
+ * The client issues HTTP GET requests for every read. It has exactly one
+ * write path: `createAppAvailability`, a dedicated method for
+ * `POST /v2/appAvailabilities`. There is deliberately no generic `request`
+ * method that accepts an arbitrary verb, so no other write can be expressed.
  */
 
 import jwt from 'jsonwebtoken';
@@ -175,6 +177,55 @@ export interface AppAvailabilitySummary {
   id: string;
   availableInNewTerritories: boolean;
   territories: TerritoryAvailabilitySummary[];
+}
+
+/**
+ * One territory availability, with the identifier Apple assigned to it.
+ *
+ * The identifier is needed to write: `POST /v2/appAvailabilities` links new
+ * territory availabilities to the app through their own identifiers.
+ */
+export interface TerritoryAvailabilityDetail extends TerritoryAvailabilitySummary {
+  /** The App Store Connect id of the `territoryAvailabilities` resource. */
+  id: string;
+}
+
+/** The availability record with its territory availabilities, fully resolved. */
+export interface AppAvailabilityDetail extends AppAvailabilitySummary {
+  /** The territory availabilities, each with its own resource id. */
+  territories: TerritoryAvailabilityDetail[];
+}
+
+/**
+ * The action a `set_app_availability` call performs.
+ *
+ * `remove` takes the app out of sale in the chosen territories.
+ * `restore` puts it back on sale.
+ */
+export type AppAvailabilityAction = 'remove' | 'restore';
+
+/** The body of a `POST /v2/appAvailabilities` request. */
+export interface AppAvailabilityCreateRequest {
+  data: {
+    type: 'appAvailabilities';
+    attributes: {
+      availableInNewTerritories: boolean;
+    };
+    relationships: {
+      app: { data: { type: 'apps'; id: string } };
+      territoryAvailabilities: {
+        data: { type: 'territoryAvailabilities'; id: string }[];
+      };
+    };
+  };
+  included: {
+    type: 'territoryAvailabilities';
+    id?: string;
+    attributes: { available: boolean };
+    relationships: {
+      territory: { data: { type: 'territories'; id: string } };
+    };
+  }[];
 }
 
 /** One in-app purchase or one auto-renewable subscription of the app. */
@@ -482,26 +533,147 @@ export class AppStoreConnectClient {
   /**
    * Read the availability of an app.
    *
-   * `GET /v1/apps/{id}/appAvailabilityV2`. The availability record of the app
-   * carries one territory availability per territory, and they are requested
-   * inline so that a single call answers the whole question.
+   * Two endpoints are involved:
+   *
+   * 1. `GET /v1/apps/{id}/appAvailabilityV2` gives the `appAvailabilities`
+   *    resource of the app. Its `include=territoryAvailabilities` accepts a
+   *    `limit[territoryAvailabilities]` of at most 50, and that limit applies
+   *    to the included side of the response, so the inline territories have to
+   *    be paged through the `links.next` of the included set.
+   * 2. `GET /v2/appAvailabilities/{id}/territoryAvailabilities` lists the same
+   *    territory availabilities as first-class resources. It accepts a
+   *    `limit` of at most 200 and is paginated by `links.next`.
+   *
+   * The second endpoint is used for the territory list, because it returns
+   * every territory in one pass and each territory availability carries its
+   * own resource id, which the write path needs. The first endpoint is used
+   * for the availability record itself and for `availableInNewTerritories`.
+   *
+   * Every page of both endpoints is followed, so the result holds every
+   * territory of the app and not only the first page.
    */
-  async getAppAvailability(appId: string): Promise<AppAvailabilitySummary[]> {
+  async getAppAvailability(appId: string): Promise<AppAvailabilityDetail[]> {
+    // The `include=territoryAvailabilities` of the v1 endpoint has its own
+    // `links.next`, because the limit of 50 applies to the included side of
+    // the response. The pages of the include are followed, so the territory
+    // data of the availability record is complete.
     const { data, included } = await this.getAllPages(
       `/v1/apps/${encodeURIComponent(appId)}/appAvailabilityV2` +
-        `?include=territoryAvailabilities&limit[territoryAvailabilities]=200`,
+        '?include=territoryAvailabilities&limit[territoryAvailabilities]=50',
     );
+
+    if (data.length === 0) {
+      return [];
+    }
 
     const territoriesById = indexById(included, 'territories');
-    const availabilitiesByParent = groupByParent(
-      included,
-      'territoryAvailabilities',
-      'appAvailabilityV2',
+
+    const results: AppAvailabilityDetail[] = [];
+
+    for (const raw of data) {
+      const availabilityId = idOf(raw);
+      const attributes = attributesOf(raw);
+
+      const territoryAvailabilities = await this.listTerritoryAvailabilities(
+        availabilityId,
+        territoriesById,
+      );
+
+      results.push({
+        id: availabilityId,
+        availableInNewTerritories: bool(attributes.availableInNewTerritories),
+        territories: territoryAvailabilities,
+      });
+    }
+
+    return results;
+  }
+
+  /**
+   * List every territory availability of an app availability record.
+   *
+   * `GET /v2/appAvailabilities/{id}/territoryAvailabilities`. The endpoint
+   * returns up to 200 resources per page, and `links.next` points at the
+   * following page, so the whole list is collected by following it.
+   */
+  private async listTerritoryAvailabilities(
+    availabilityId: string,
+    territoriesById: Map<string, Record<string, unknown>>,
+  ): Promise<TerritoryAvailabilityDetail[]> {
+    if (!availabilityId) return [];
+
+    const { data, included } = await this.getAllPages(
+      `/v2/appAvailabilities/${encodeURIComponent(availabilityId)}/territoryAvailabilities` +
+        '?include=territory&limit=200',
     );
 
-    return data.map((raw) =>
-      toAppAvailabilitySummary(raw, availabilitiesByParent, territoriesById),
-    );
+    const territoryIndex = new Map(territoriesById);
+    for (const territory of indexById(included, 'territories').values()) {
+      const id = idOf(territory);
+      if (id) territoryIndex.set(id, territory);
+    }
+
+    return data.map((raw) => {
+      const attributes = attributesOf(raw);
+      const territoryId = relationshipIdOf(raw, 'territory');
+      const territory = territoryIndex.get(territoryId);
+      const territoryAttributes = territory ? attributesOf(territory) : {};
+
+      const contentStatuses = attributes.contentStatuses;
+
+      return {
+        id: idOf(raw),
+        territory: territoryId || null,
+        territoryCurrency: str(territoryAttributes.currency),
+        available: bool(attributes.available),
+        releaseDate: str(attributes.releaseDate),
+        preOrderEnabled: bool(attributes.preOrderEnabled),
+        preOrderPublishDate: str(attributes.preOrderPublishDate),
+        contentStatuses: Array.isArray(contentStatuses)
+          ? contentStatuses.filter((value): value is string => typeof value === 'string')
+          : [],
+      } satisfies TerritoryAvailabilityDetail;
+    });
+  }
+
+  /**
+   * Create an app availability record for an app.
+   *
+   * `POST /v2/appAvailabilities`. The body follows the
+   * `AppAvailabilityV2CreateRequest` schema of Apple: a `data` object with
+   * the `availableInNewTerritories` attribute and the `app` and
+   * `territoryAvailabilities` relationships, plus an `included` array with one
+   * `territoryAvailabilities` resource per territory.
+   *
+   * This is the only write of the client. The method takes a fully built
+   * body, so the caller decides which territories change and to what value;
+   * the client does not interpret a policy of its own.
+   */
+  async createAppAvailability(body: AppAvailabilityCreateRequest): Promise<void> {
+    const url = `${this.baseUrl}/v2/appAvailabilities`;
+    const token = this.buildToken();
+
+    this.logger.debug('POST request', {
+      url,
+      territories: body.included.map((item) => item.relationships.territory.data.id),
+      available: body.included.map((item) => item.attributes.available),
+    });
+
+    const response = await this.fetchImpl(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    });
+
+    if (!response.ok) {
+      const error = await parseErrorResponse(response);
+      this.logger.warn('API request failed', { url, status: error.status, code: error.code });
+      throw new AppStoreApiException(error);
+    }
   }
 
   /**
@@ -802,41 +974,6 @@ export function toAppPricePointSummary(
     proceeds: str(a.proceeds),
     territory: territoryId || null,
     territoryCurrency: str(territoryAttributes.currency),
-  };
-}
-
-export function toAppAvailabilitySummary(
-  raw: unknown,
-  availabilitiesByParent: Map<string, Record<string, unknown>[]>,
-  territoriesById: Map<string, Record<string, unknown>>,
-): AppAvailabilitySummary {
-  const a = attributesOf(raw);
-  const id = idOf(raw);
-
-  const territories = (availabilitiesByParent.get(id) ?? []).map((item) => {
-    const ta = attributesOf(item);
-    const territoryId = relationshipIdOf(item, 'territory');
-    const territory = territoriesById.get(territoryId);
-    const territoryAttributes = territory ? attributesOf(territory) : {};
-
-    const contentStatuses = ta.contentStatuses;
-    return {
-      territory: territoryId || null,
-      territoryCurrency: str(territoryAttributes.currency),
-      available: bool(ta.available),
-      releaseDate: str(ta.releaseDate),
-      preOrderEnabled: bool(ta.preOrderEnabled),
-      preOrderPublishDate: str(ta.preOrderPublishDate),
-      contentStatuses: Array.isArray(contentStatuses)
-        ? contentStatuses.filter((value): value is string => typeof value === 'string')
-        : [],
-    } satisfies TerritoryAvailabilitySummary;
-  });
-
-  return {
-    id,
-    availableInNewTerritories: bool(a.availableInNewTerritories),
-    territories,
   };
 }
 
